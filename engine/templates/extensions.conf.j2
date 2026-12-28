@@ -37,7 +37,7 @@ same => n,Wait(1)
 same => n,Goto(wait_browser)
 same => n(dial_browser),Set(BROWSER_PICKUP_REMAINING=$[${BROWSER_PICKUP_DEADLINE}-${EPOCH}])
 same => n,GotoIf($[${BROWSER_PICKUP_REMAINING}<=0]?unanswered)
-same => n,Dial({{ dialstr }},${BROWSER_PICKUP_REMAINING})
+same => n,Dial(${BROWSER_CONTACTS},${BROWSER_PICKUP_REMAINING})
 ; A Contact can disappear between the poll and Dial().  Resume waiting only for that transport
 ; race; a real decline/busy/no-answer remains the user's final decision.
 same => n,GotoIf($["${DIALSTATUS}"="CHANUNAVAIL" & ${EPOCH}<${BROWSER_PICKUP_DEADLINE}]?wait_browser)
