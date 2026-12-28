@@ -53,12 +53,12 @@ def save_cached_contacts(data_dir: str, iid: str, contacts: dict[str, dict]) -> 
 
 def clean_push_param(param: str) -> str:
     value = str(param or "").strip().strip("\"'")
-    if ":" in value and "&" in value:
-        # e.g. "<team>.<bundle>.voip:voip&<team>.<bundle>:remote" -> keep first/voip part
+    if "&" in value:
+        # e.g. "ABCD1234.org.linphone.phone.voip&remote" or "<id>:voip&<id>:remote"
         parts = [p.strip() for p in value.split("&") if p.strip()]
-        chosen = next((p for p in parts if p.endswith(":voip")), parts[0])
-        value = chosen.split(":", 1)[0]
-    elif ":" in value:
+        chosen = next((p for p in parts if p.endswith(":voip") or ".voip" in p), parts[0])
+        value = chosen
+    if ":" in value:
         head, tail = value.rsplit(":", 1)
         if tail in ("voip", "remote"):
             value = head
@@ -125,6 +125,28 @@ def parse_pjsip_contacts_output(cli_output: str, usernames: set[str]) -> dict[st
     return found
 
 
+def cache_contact_from_uri(data_dir: str, iid: str, username: str, uri: str) -> dict | None:
+    """Parse RFC 8599 push params from a raw SIP Contact URI and persist if new/changed."""
+    user = str(username or "").strip()
+    if not user or not data_dir or not iid:
+        return None
+    parsed = parse_contact_push_params(uri)
+    if not parsed:
+        return None
+    info = {**parsed, "updated_at": int(time.time())}
+    cached = load_cached_contacts(data_dir, iid)
+    prev = cached.get(user) or {}
+    if (prev.get("pn_provider") != info["pn_provider"]
+            or prev.get("pn_param") != info["pn_param"]
+            or prev.get("pn_prid") != info["pn_prid"]
+            or not os.path.exists(_cache_path(data_dir, iid))):
+        cached[user] = info
+        save_cached_contacts(data_dir, iid, cached)
+        log.info("linphone-push token cached for line=%s user=%s provider=%s param=%s",
+                 iid, user, info["pn_provider"], info["pn_param"])
+    return info
+
+
 def harvest_contacts_from_output(data_dir: str, iid: str, cli_output: str,
                                  usernames: set[str]) -> dict[str, dict]:
     cached = load_cached_contacts(data_dir, iid)
@@ -171,7 +193,7 @@ def send_push(push_cfg: dict, contact_params: dict, call_id: str) -> dict:
             and contact_params.get("pn_prid")):
         raise ValueError("No cached Linphone push token yet; register Linphone once first")
 
-    safe_call_id = re.sub(r"[^A-Za-z0-9._@-]+", "", str(call_id or ""))[:64] or f"call-{int(time.time())}"
+    safe_call_id = re.sub(r"[^A-Za-z0-9~-]+", "-", str(call_id or "")).strip("-")[:64] or f"call-{int(time.time())}"
     body = {
         "pn_provider": str(contact_params["pn_provider"]),
         "pn_param": clean_push_param(contact_params["pn_param"]),

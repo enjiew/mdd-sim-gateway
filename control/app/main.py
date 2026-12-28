@@ -3327,7 +3327,7 @@ async def lifespan(app: FastAPI):
         rt = await hub.runtime.get(str(line_id))
         return rt.get("ip") if rt and rt.get("running") else None
 
-    hub.sip_tls_proxy = sip_tls_proxy.SipTlsProxyManager(_resolve_engine_ip)
+    hub.sip_tls_proxy = sip_tls_proxy.SipTlsProxyManager(_resolve_engine_ip, data_dir=cfg.DATA_DIR)
     await hub.sip_tls_proxy.reconcile(cfg.list_instances())
     for iid in recovered_modem_lines:
         asyncio.create_task(_auto_start_hotplugged_line(iid))

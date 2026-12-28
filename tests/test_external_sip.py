@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 
 from jinja2 import Environment, FileSystemLoader
 
-from control.app import config, linphone_push
+from control.app import config, linphone_push, sip_tls_proxy
 from engine import render
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -99,6 +99,26 @@ class ExternalSipTests(unittest.TestCase):
         sent_headers = post_fn.call_args_list[1].args[1]
         self.assertEqual(sent_headers["From"], "sip:alice@sip.linphone.org")
         self.assertEqual(sent_headers["x-api-key"], "key123")
+
+    def test_clean_push_param_strips_bare_ampersand_remote_and_proxy_sniffs_register(self):
+        self.assertEqual(
+            linphone_push.clean_push_param("ABCD1234.org.linphone.phone.voip&remote"),
+            "ABCD1234.org.linphone.phone.voip",
+        )
+        raw_sip = (
+            "REGISTER sip:sim.example.test SIP/2.0\r\n"
+            'Contact: "sim1" <sip:sim1@172.19.0.3:44196;'
+            "pn-prid=deadbeef1234:voip&cafebabe:remote;"
+            "pn-provider=apns;pn-param=ABCD1234.org.linphone.phone.voip&remote;"
+            'transport=tls>;+sip.instance="<urn:uuid:1111>"\r\n\r\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            got = sip_tls_proxy.sniff_sip_push_contacts(tmp, "1", raw_sip)
+            self.assertEqual(got, ["sim1"])
+            reloaded = linphone_push.load_cached_contacts(tmp, "1")
+            self.assertEqual(reloaded["sim1"]["pn_provider"], "apns")
+            self.assertEqual(reloaded["sim1"]["pn_param"], "ABCD1234.org.linphone.phone.voip")
+            self.assertEqual(reloaded["sim1"]["pn_prid"], "deadbeef1234:voip")
 
 
 if __name__ == "__main__":
