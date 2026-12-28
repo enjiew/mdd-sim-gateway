@@ -102,6 +102,7 @@ const zh = {
   'SIM removed — line stopped': 'SIM 已拔出，线路已停止', 'Reader unplugged — line stopped': '读卡器已拔出，线路已停止',
   'Card reader connected': '读卡器已连接', 'Card reader disconnected': '读卡器已断开',
   'SMS from {peer}': '收到来自 {peer} 的短信', 'Incoming call from {peer}': '收到 {peer} 的来电',
+  'Open Calls': '前往通话', 'Open Messages': '查看短信', 'Call recording saved': '本地通话录音已保存',
   'Balance and allowance': '余额与余量', Balance: '余额', 'Valid until': '有效期',
   'SMS remaining': '剩余短信', 'Data remaining': '剩余流量', 'Voice remaining': '剩余通话',
   'Activated at': '激活时间', 'Configure to enable reminders': '配置后通知',

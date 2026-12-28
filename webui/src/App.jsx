@@ -156,7 +156,12 @@ export default function App() {
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
   }, [])
-  const showToast = useCallback((message) => { clearTimeout(toastTimer.current); setToast({ message, id: Date.now() }); toastTimer.current=setTimeout(()=>setToast(null),5000) }, [])
+  const showToast = useCallback((message, action = null) => {
+    clearTimeout(toastTimer.current)
+    const ms = action?.durationMs || 5000
+    setToast({ message, action, id: Date.now() })
+    toastTimer.current = setTimeout(() => setToast(null), ms)
+  }, [])
   const openUpdateDialog=useCallback(update=>{setSystemMeta(s=>({...s,update}));setUpdateOpen(true)},[])
   const expireAuth=useCallback(()=>{
     setCsrf('')
@@ -263,8 +268,8 @@ export default function App() {
     if(['device','capability','cellular','engine'].includes(msg.type)) refresh()
     if(msg.type==='sms') loadUnread()
     wsEvents.current.handlers.forEach(h=>h(msg))
-    if(msg.type==='sms'&&msg.message?.direction==='in')showToast(t('SMS from {peer}',{peer:msg.message.peer}))
-    if(msg.type==='call'&&msg.call?.direction==='in')showToast(t('Incoming call from {peer}',{peer:msg.call.peer}))
+    if(msg.type==='sms'&&msg.message?.direction==='in')showToast(t('SMS from {peer}',{peer:msg.message.peer}),{label:t('Open Messages'),durationMs:8000,onClick:()=>{setSelected(String(msg.instance));setView('messages')}})
+    if(msg.type==='call'&&msg.call?.direction==='in')showToast(t('Incoming call from {peer}',{peer:msg.call.peer}),{label:t('Open Calls'),durationMs:15000,onClick:()=>{setSelected(String(msg.instance));setView('calls')}})
   },expireAuth,()=>setOriginRefused(true))},[refresh,showToast,t,authState?.authenticated,expireAuth,loadUnread])
   const subscribe=useCallback(h=>{wsEvents.current.handlers.add(h);return()=>wsEvents.current.handlers.delete(h)},[])
   if (!authState) return <div className="auth-shell"><div className="auth-card"><h1>MDD Sim Gateway</h1><p>{t('Loading…')}</p></div></div>
@@ -290,7 +295,7 @@ export default function App() {
     <button className="u-menu" onClick={()=>setMenuOpen(!menuOpen)}>☰</button>
     {menuOpen&&<button className="u-scrim" aria-label={t('Close menu')} onClick={()=>setMenuOpen(false)}/>}
     <main className="u-main"><header><div><h1>{t(NAV.find(x=>x[0]===view)?.[1]||view)}</h1><p>{t(`page.${view}.subtitle`)}</p></div><div className="u-live"><span className="u-dot" />{initialLoading?t('Loading…'):loadErrors.devices?t('Loading failed'):unifiedAvailable.current?t('Live device control'):t('Compatibility view')}</div></header><div className="u-content">{originRefused&&<div className="u-update-banner rollback" role="alert"><b>{t('Live updates and the softphone are off: the gateway does not recognise the address this page was opened from.')}</b><span>{t('A reverse proxy in front of the gateway must keep the Host header (nginx: proxy_set_header Host $http_host;), or be listed under Settings → Security → Trusted reverse proxies and send X-Forwarded-Host.')}</span></div>}{updateRun&&<div className={`u-update-banner ${updateRun.phase==='rollback'?'rollback':''}`} role="status"><b>{updateRun.phase==='rollback'?t('The update to v{version} failed; restoring the previous version…',{version:updateRun.target||''}):t('Updating to v{version}: {step}',{version:updateRun.target||'',step:t(UPDATE_PHASES[normalizedUpdatePhase(updateRun.phase)]||UPDATE_PHASES.requested)})}</b><span>{t('Until the update finishes, the version shown may change and lines may briefly reconnect.')}</span></div>}<div className="u-note" role="note">{t('Responsible use notice')}</div>{content}</div></main>
-    {toast&&<div className="u-toast" key={toast.id} role="status">{toast.message}</div>}
+    {toast&&<div className={`u-toast${toast.action?' clickable':''}`} key={toast.id} role={toast.action?'button':'status'} tabIndex={toast.action?0:undefined} onClick={toast.action?()=>{const fn=toast.action.onClick;clearTimeout(toastTimer.current);setToast(null);fn?.()}:undefined} onKeyDown={toast.action?(e)=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();const fn=toast.action.onClick;clearTimeout(toastTimer.current);setToast(null);fn?.()}}:undefined}><span>{toast.message}</span>{toast.action?.label&&<span className="u-toast-action">{toast.action.label} ▸</span>}</div>}
     {updateOpen&&systemMeta.update?.update_available&&<UpdateModal update={systemMeta.update} current={systemMeta.version} t={t} onClose={()=>setUpdateOpen(false)}/>}
   </div>
 }

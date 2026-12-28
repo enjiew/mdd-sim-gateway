@@ -148,6 +148,8 @@ export default function Softphone({ selected, subscribe, instances, cards, devic
   const [keypad, setKeypad] = useState(false)
   const [dtmfSeq, setDtmfSeq] = useState('')   // digits/symbols entered since the keypad opened
   const [recording, setRecording] = useState(false)
+  const recordingRef = useRef(false)
+  const callNumberRef = useRef('')
   // 'present' | 'none' | 'insecure' | 'unknown'. Starts optimistic so the notice can only
   // ever appear once the probe has actually answered.
   const [micPresence, setMicPresence] = useState('present')
@@ -311,9 +313,29 @@ export default function Softphone({ selected, subscribe, instances, cards, devic
     return () => { alive = false; if (phone.current) { phone.current.stop(); phone.current = null } }
   }, [id])
 
+  useEffect(() => { callNumberRef.current = call?.number || '' }, [call?.number])
+
+  const finishLocalRecording = useCallback(async (peerNumber) => {
+    if (!recordingRef.current || !phone.current) return
+    recordingRef.current = false
+    setRecording(false)
+    try {
+      const blob = await phone.current.stopRecording()
+      if (blob && blob.size > 0) {
+        const safePeer = String(peerNumber || callNumberRef.current || 'rec').replace(/[^0-9A-Za-z+_-]+/g, '') || 'rec'
+        const url = URL.createObjectURL(blob)
+        const a = document.createElement('a')
+        a.href = url; a.download = `call-${safePeer}-${Date.now()}.webm`; a.click()
+        setTimeout(() => URL.revokeObjectURL(url), 10000)
+        toast(t('Call recording saved'))
+      }
+    } catch {}
+  }, [t])
+
   const clearCallSoon = (endCause) => {
+    void finishLocalRecording(callNumberRef.current)
     setCall((c) => c ? { ...c, state: 'ended', endCause } : null)
-    setKeypad(false); setMuted(false); setRecording(false)
+    setKeypad(false); setMuted(false)
     loadCalls()
   }
   // The listen-only notice belongs to one call; drop it once the screen goes back to idle.
@@ -562,6 +584,7 @@ export default function Softphone({ selected, subscribe, instances, cards, devic
   // (→ clearCallSoon), but if that event is delayed or missed the UI has already left the
   // active/ringing screen instead of stranding on it.
   const hangup = async () => {
+    await finishLocalRecording(call?.number)
     if (call?.transport === 'cellular') {
       setCellularBusy(true)
       try {
@@ -575,7 +598,7 @@ export default function Softphone({ selected, subscribe, instances, cards, devic
       finally { setCellularBusy(false) }
     } else phone.current?.hangup()
     setCall((c) => (c && c.state !== 'ended') ? { ...c, state: 'ended', endCause: c.endCause } : c)
-    setKeypad(false); setMuted(false); setRecording(false)
+    setKeypad(false); setMuted(false)
     setTimeout(() => setCall((c) => (c && c.state === 'ended') ? null : c), 2500)
   }
   // Declining a ringing incoming call must send 603 (→ "declined"), not a bare hangup
@@ -589,15 +612,13 @@ export default function Softphone({ selected, subscribe, instances, cards, devic
   const toggleMute = () => { const m = !muted; setMuted(m); phone.current?.setMuted(m) }
   const toggleRecord = async () => {
     if (!phone.current) return
-    if (recording) {
-      const blob = await phone.current.stopRecording(); setRecording(false)
-      if (blob) {
-        const url = URL.createObjectURL(blob)
-        const a = document.createElement('a')
-        a.href = url; a.download = `call-${call?.number || 'rec'}-${Date.now()}.webm`; a.click()
-        setTimeout(() => URL.revokeObjectURL(url), 10000)
-      }
-    } else { const ok = await phone.current.startRecording(); setRecording(ok) }
+    if (recordingRef.current) {
+      await finishLocalRecording(call?.number)
+    } else {
+      const ok = await phone.current.startRecording()
+      recordingRef.current = Boolean(ok)
+      setRecording(Boolean(ok))
+    }
   }
 
   if (initialLoading && !id) return <p role="status">{t('Loading')}…</p>

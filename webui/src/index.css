@@ -410,6 +410,9 @@ label:has(>.u-toggle) { display:flex; align-items:center; gap:10px; min-height:3
  .u-routing-policy .u-card-head { align-items:flex-start; }.u-routing-policy .u-head-actions { align-items:flex-end; flex-direction:column; }.u-routing-impact { margin-top:12px; }.u-proxy-row,.u-proxy-row:has(.u-proxy-auth) { grid-template-columns:1fr auto; gap:11px; }.u-proxy-identity,.u-proxy-primary,.u-proxy-secondary,.u-proxy-auth { grid-column:1 / -1; }.u-proxy-actions { grid-column:2; grid-row:1; align-self:center; flex-direction:row; }.u-proxy-secondary small { white-space:normal; }.u-support-actions { align-items:flex-start; flex-direction:column; gap:14px; }
  .u-settings-card-head { align-items:stretch; flex-direction:column; gap:12px; }.u-settings-card-head .btn { align-self:flex-start; }.u-settings-facts { grid-template-columns:1fr; }.u-settings-toggle { align-items:flex-start; }.u-settings-actions .btn { width:100%; }
 }
+.u-toast.clickable { display:inline-flex; align-items:center; justify-content:center; gap:10px; cursor:pointer; }
+.u-toast.clickable:hover { background:#1e3a8a; }
+.u-toast-action { display:inline-flex; align-items:center; padding:2px 9px; border-radius:999px; background:#ffffff22; font-size:12px; font-weight:700; white-space:nowrap; }
 /* First-run and sign-in gate. */
 .auth-shell{min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(circle at 20% 10%,#103a61 0,transparent 34%),#071521;color:#eaf6ff}
 .auth-card{width:min(420px,100%);display:grid;gap:18px;padding:36px;border:1px solid #24445d;border-radius:24px;background:rgba(12,31,46,.94);box-shadow:0 30px 80px #0008}
