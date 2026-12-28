@@ -51,14 +51,6 @@ export default function SimConfig({ instances, selected, refresh, cards, setSele
     }).catch(() => {})
     return () => { cancelled = true }
   }, [])
-  useEffect(() => {
-    let cancelled = false
-    if (!managedSelected?.id) { setExtSipInfo(null); return }
-    api.externalSip(managedSelected.id).then((info) => {
-      if (!cancelled) setExtSipInfo(info)
-    }).catch(() => { if (!cancelled) setExtSipInfo(null) })
-    return () => { cancelled = true }
-  }, [managedSelected?.id, managedSelected?.sip?.external?.length, saving])
 
   // Refresh the physical-reader list whenever the detected-card set changes (hotplug).
   // pcsc-lite can briefly reject a new context while the modem bridge reconnects. Keep the
@@ -93,6 +85,14 @@ export default function SimConfig({ instances, selected, refresh, cards, setSele
   const boundLineId = String(targetDevice?.instance_id || '')
   const managedSelected = selected && String(selected.id) === String(boundLineId || savedLineId)
     ? selected : null
+  useEffect(() => {
+    let cancelled = false
+    if (!managedSelected?.id) { setExtSipInfo(null); return }
+    api.externalSip(managedSelected.id).then((info) => {
+      if (!cancelled) setExtSipInfo(info)
+    }).catch(() => { if (!cancelled) setExtSipInfo(null) })
+    return () => { cancelled = true }
+  }, [managedSelected?.id, managedSelected?.sip?.external?.length, saving])
   useEffect(() => {
     if (!managedSelected) {
       if (targetDevice?.present === false) setForm(emptyInstance())
@@ -469,14 +469,14 @@ export default function SimConfig({ instances, selected, refresh, cards, setSele
                   </div>
                   <Field label={t('SIP password')}>
                     <div style={{ display: 'flex', gap: 6 }}>
-                      <input className="mono" type={showExtPass ? 'text' : 'password'} value={ext0.password || ''}
+                      <input className="mono" type={showExtPass ? 'text' : 'password'} value={ext0.password || savedAcc?.password || ''}
                         onChange={(e) => setExt0({ password: e.target.value })}
                         placeholder={t('Auto-generated on save if blank')} style={{ flex: 1 }} />
                       <button type="button" className="btn btn-ghost" onClick={() => setShowExtPass((v) => !v)}>
                         {showExtPass ? t('Hide') : t('Show')}
                       </button>
                       <button type="button" className="btn btn-ghost" onClick={genPass}>{t('Generate')}</button>
-                      {ext0.password && <button type="button" className="btn btn-ghost" onClick={() => copyText(ext0.password)}>{t('Copy')}</button>}
+                      {(ext0.password || savedAcc?.password) && <button type="button" className="btn btn-ghost" onClick={() => copyText(ext0.password || savedAcc?.password)}>{t('Copy')}</button>}
                     </div>
                   </Field>
                   {extSipInfo && (
