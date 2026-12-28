@@ -296,6 +296,18 @@ def build_context(cfg):
             pcscf = ""
     sip = cfg.get("sip", {})
     webrtc = sip.get("webrtc", {}) or {}
+    external_sip = [
+        {
+            "username": str(item.get("username") or "").strip(),
+            "password": str(item.get("password") or "").strip(),
+            "srtp": str(item.get("srtp") or "optional").strip().lower(),
+        }
+        for item in (sip.get("external") or [])
+        if isinstance(item, dict) and str(item.get("username") or "").strip()
+        and str(item.get("password") or "").strip()
+    ]
+    sip_tls_cert = "/certs/sip.crt" if os.path.isfile("/certs/sip.crt") and os.path.isfile("/certs/sip.key") else "/certs/self-signed.crt"
+    sip_tls_key = "/certs/sip.key" if sip_tls_cert == "/certs/sip.crt" else "/certs/self-signed.key"
     ami_secret = str(cfg.get("ami_secret") or "")
     webrtc_password = str(webrtc.get("password") or "")
     if not ami_secret:
@@ -366,6 +378,9 @@ def build_context(cfg):
         "webrtc_enable": bool(webrtc.get("enable", True)),
         "webrtc_user": webrtc.get("username", "webrtc"),
         "webrtc_password": webrtc_password,
+        "external_sip": external_sip,
+        "sip_tls_cert": sip_tls_cert,
+        "sip_tls_key": sip_tls_key,
         # Container-internal plain WS listener; must match control/app/softphone_ws.py.
         "webrtc_ws_addr": ws_addr,
         "webrtc_ws_port": 8088,

@@ -35,15 +35,20 @@ class ProductBoundaryTests(unittest.TestCase):
             config.save({
                 "settings": {"telegram": {"commands": {"enabled": True}}},
                 "instances": {"1": {"id": "1", "sip": {
-                    "external": [{"username": "remote", "password": "secret"}]}}},
+                    "external": [
+                        {"username": "volte_ims", "password": "bad"},
+                        {"username": "remote", "password": "secret"},
+                    ]}}},
             })
             loaded = config.load()
             self.assertNotIn("commands", loaded["settings"]["telegram"])
-            self.assertEqual(loaded["instances"]["1"]["sip"]["external"], [])
+            # Reserved Asterisk endpoint names are dropped; valid external SIP accounts are normalized.
+            self.assertEqual([a["username"] for a in loaded["instances"]["1"]["sip"]["external"]], ["remote"])
 
             saved = config.upsert_instance({"id": "1", "sip": {
-                "external": [{"username": "remote", "password": "secret"}]}})
-            self.assertEqual(saved["sip"]["external"], [])
+                "external": [{"username": "webrtc", "password": "bad"},
+                             {"username": "remote", "password": "secret"}]}})
+            self.assertEqual([a["username"] for a in saved["sip"]["external"]], ["remote"])
 
     def test_retired_activation_event_is_removed_from_every_notification_channel(self):
         temp, paths = self.temp_config()

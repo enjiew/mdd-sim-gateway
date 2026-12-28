@@ -38,6 +38,9 @@ export default function SimConfig({ instances, selected, refresh, cards, setSele
   // so the choice does not require a trip to the settings page to interpret.
   const [systemDefaultVm, setSystemDefaultVm] = useState(null)
   const [systemDefaultRec, setSystemDefaultRec] = useState(null)
+  const [extSipInfo, setExtSipInfo] = useState(null)
+  const [showExtPass, setShowExtPass] = useState(false)
+  const [lpTesting, setLpTesting] = useState(false)
   useEffect(() => {
     let cancelled = false
     api.settings().then((s) => {
@@ -48,6 +51,14 @@ export default function SimConfig({ instances, selected, refresh, cards, setSele
     }).catch(() => {})
     return () => { cancelled = true }
   }, [])
+  useEffect(() => {
+    let cancelled = false
+    if (!managedSelected?.id) { setExtSipInfo(null); return }
+    api.externalSip(managedSelected.id).then((info) => {
+      if (!cancelled) setExtSipInfo(info)
+    }).catch(() => { if (!cancelled) setExtSipInfo(null) })
+    return () => { cancelled = true }
+  }, [managedSelected?.id, managedSelected?.sip?.external?.length, saving])
 
   // Refresh the physical-reader list whenever the detected-card set changes (hotplug).
   // pcsc-lite can briefly reject a new context while the modem bridge reconnects. Keep the
@@ -392,6 +403,132 @@ export default function SimConfig({ instances, selected, refresh, cards, setSele
             onChange={(e) => updSip({ webrtc: { ...form.sip.webrtc, enable: e.target.checked } })} />
           {t('Enable browser softphone (WebRTC)')}
         </label>
+
+        {(() => {
+          const extList = Array.isArray(form.sip?.external) ? form.sip.external : []
+          const ext0 = extList[0] || {
+            enable: false, username: `sim${form.id || '1'}`, password: '', srtp: 'optional',
+            linphone_push: { enabled: false, api_key: '', from_uri: '' },
+          }
+          const setExt0 = (patch) => {
+            const next = { ...ext0, ...patch }
+            updSip({ external: [next, ...extList.slice(1)] })
+          }
+          const setLp0 = (patch) => setExt0({ linphone_push: { ...(ext0.linphone_push || {}), ...patch } })
+          const genPass = () => {
+            const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
+            const arr = new Uint8Array(16)
+            crypto.getRandomValues(arr)
+            setExt0({ password: Array.from(arr, (b) => chars[b % chars.length]).join('') })
+            setShowExtPass(true)
+          }
+          const copyText = (val) => {
+            try { navigator.clipboard?.writeText(String(val || '')) } catch {}
+          }
+          const savedAcc = extSipInfo?.accounts?.find((a) => a.username === ext0.username) || extSipInfo?.accounts?.[0]
+          const testLp = async () => {
+            if (!form.id) return
+            setLpTesting(true)
+            try {
+              await api.testLinphonePush(form.id, {
+                username: ext0.username,
+                api_key: ext0.linphone_push?.api_key || '',
+                from_uri: ext0.linphone_push?.from_uri || '',
+              })
+              setPinMsg(t('Linphone wake push sent OK ✓'))
+            } catch (err) {
+              setPinMsg(`${t('Error')}: ${err.message}`)
+            } finally { setLpTesting(false) }
+          }
+          return (
+            <div style={{ marginTop: 18, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
+              <h4 style={{ margin: '0 0 6px' }}>{t('External SIP client (Linphone / Zoiper / Groundwire)')}</h4>
+              <p style={{ fontSize: 11, color: 'var(--text-mute)', margin: '0 0 8px', lineHeight: 1.5 }}>
+                {t('Connect native iOS/Android SIP apps via SIP-TLS + SRTP. Incoming calls ring both the browser and external SIP clients in parallel.')}
+              </p>
+              <label>
+                <input type="checkbox" style={{ width: 'auto', marginRight: 8 }} checked={!!ext0.enable}
+                  onChange={(e) => setExt0({ enable: e.target.checked, username: ext0.username || `sim${form.id || '1'}` })} />
+                {t('Enable external SIP-TLS account')}
+              </label>
+              {ext0.enable && (
+                <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div className="u-form-grid" style={{ gap: 10 }}>
+                    <Field label={t('SIP username')}>
+                      <input className="mono" maxLength={32} value={ext0.username || ''}
+                        onChange={(e) => setExt0({ username: e.target.value.replace(/[^A-Za-z0-9_-]/g, '') })}
+                        placeholder={`sim${form.id || '1'}`} />
+                    </Field>
+                    <Field label={t('Media encryption (SRTP)')}>
+                      <select value={ext0.srtp || 'optional'} onChange={(e) => setExt0({ srtp: e.target.value })}>
+                        <option value="optional">{t('SRTP Optional (Recommended)')}</option>
+                        <option value="sdes">{t('SRTP Required (SDES)')}</option>
+                        <option value="none">{t('Plain RTP (Unencrypted)')}</option>
+                      </select>
+                    </Field>
+                  </div>
+                  <Field label={t('SIP password')}>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <input className="mono" type={showExtPass ? 'text' : 'password'} value={ext0.password || ''}
+                        onChange={(e) => setExt0({ password: e.target.value })}
+                        placeholder={t('Auto-generated on save if blank')} style={{ flex: 1 }} />
+                      <button type="button" className="btn btn-ghost" onClick={() => setShowExtPass((v) => !v)}>
+                        {showExtPass ? t('Hide') : t('Show')}
+                      </button>
+                      <button type="button" className="btn btn-ghost" onClick={genPass}>{t('Generate')}</button>
+                      {ext0.password && <button type="button" className="btn btn-ghost" onClick={() => copyText(ext0.password)}>{t('Copy')}</button>}
+                    </div>
+                  </Field>
+                  {extSipInfo && (
+                    <div className="u-note mono" style={{ fontSize: 12, lineHeight: 1.7 }}>
+                      <div><b>{t('SIP-TLS server')}:</b> {extSipInfo.host}:{extSipInfo.port} (TLS{extSipInfo.proxy_listening ? ' · ✓' : ''}) <button type="button" className="btn btn-ghost" style={{ padding: '1px 6px', fontSize: 11 }} onClick={() => copyText(`${extSipInfo.host}:${extSipInfo.port}`)}>{t('Copy')}</button></div>
+                      {extSipInfo.turn && <>
+                        <div><b>TURN:</b> {extSipInfo.turn.server} <button type="button" className="btn btn-ghost" style={{ padding: '1px 6px', fontSize: 11 }} onClick={() => copyText(extSipInfo.turn.server)}>{t('Copy')}</button></div>
+                        <div><b>TURN user:</b> {extSipInfo.turn.username} <button type="button" className="btn btn-ghost" style={{ padding: '1px 6px', fontSize: 11 }} onClick={() => copyText(extSipInfo.turn.username)}>{t('Copy')}</button></div>
+                        <div><b>TURN pass:</b> {extSipInfo.turn.credential} <button type="button" className="btn btn-ghost" style={{ padding: '1px 6px', fontSize: 11 }} onClick={() => copyText(extSipInfo.turn.credential)}>{t('Copy')}</button></div>
+                      </>}
+                    </div>
+                  )}
+                  <details style={{ marginTop: 4 }}>
+                    <summary>{t('Linphone lock-screen push (Free FlexiAPI)')}</summary>
+                    <p style={{ fontSize: 11, color: 'var(--text-mute)', margin: '6px 0', lineHeight: 1.5 }}>
+                      {t('Wake App Store Linphone on iOS lock screen using a free sip.linphone.org FlexiAPI key (subscribe.linphone.org → My Account → API Key).')}
+                    </p>
+                    <label>
+                      <input type="checkbox" style={{ width: 'auto', marginRight: 8 }} checked={!!ext0.linphone_push?.enabled}
+                        onChange={(e) => setLp0({ enabled: e.target.checked })} />
+                      {t('Enable FlexiAPI lock-screen wake push')}
+                    </label>
+                    {ext0.linphone_push?.enabled && (
+                      <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        <Field label={t('Linphone From SIP URI')}>
+                          <input className="mono" value={ext0.linphone_push?.from_uri || ''}
+                            onChange={(e) => setLp0({ from_uri: e.target.value })}
+                            placeholder="sip:yourname@sip.linphone.org" />
+                        </Field>
+                        <Field label={t('FlexiAPI Key')}>
+                          <input className="mono" type="password" value={ext0.linphone_push?.api_key || ''}
+                            onChange={(e) => setLp0({ api_key: e.target.value })}
+                            placeholder={savedAcc?.linphone_push?.has_api_key ? '•••••••• (saved)' : 'x-api-key'} />
+                        </Field>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', fontSize: 12 }}>
+                          <span style={{ color: savedAcc?.linphone_push?.cached_contact ? '#22c55e' : 'var(--text-mute)' }}>
+                            {savedAcc?.linphone_push?.cached_contact
+                              ? t('Push token cached ({provider})', { provider: savedAcc.linphone_push.cached_provider || 'apns' })
+                              : t('Waiting for Linphone to register once to capture push token')}
+                          </span>
+                          {existingLine && <button type="button" className="btn btn-ghost" disabled={lpTesting} onClick={testLp}>
+                            {lpTesting ? t('Testing…') : t('Test wake push')}
+                          </button>}
+                        </div>
+                      </div>
+                    )}
+                  </details>
+                </div>
+              )}
+            </div>
+          )
+        })()}
 
         <h4 style={{ marginBottom: 6, marginTop: 18 }}>{t('Voicemail')}</h4>
         <p style={{ fontSize: 11, color: 'var(--text-mute)', margin: '0 0 6px', lineHeight: 1.5 }}>

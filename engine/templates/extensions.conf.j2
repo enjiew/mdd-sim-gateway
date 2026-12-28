@@ -1,5 +1,7 @@
 {% set local_eps = [] %}
-{% if webrtc_enable %}{% set _ = local_eps.append('PJSIP/' ~ webrtc_user) %}{% endif %}
+{% set local_users = [] %}
+{% if webrtc_enable %}{% set _ = local_eps.append('PJSIP/' ~ webrtc_user) %}{% set _ = local_users.append(webrtc_user) %}{% endif %}
+{% for ext in (external_sip or []) %}{% set _ = local_eps.append('PJSIP/' ~ ext.username) %}{% set _ = local_users.append(ext.username) %}{% endfor %}
 {% set dialstr = local_eps | join('&') %}
 {% set inbound_ring_seconds = vm_ring_seconds if vm_enabled else 60 %}
 {# Match every non-empty printable extension without Asterisk's noisy bare `_.` wildcard.
@@ -36,7 +38,15 @@ same => n,TryExec(MixMonitor(${RECFILE},b,/usr/local/bin/notify.py call_recordin
 ; during the window is dialled with exactly the time remaining, so this does not extend voicemail
 ; or leave an INVITE alive indefinitely.
 same => n,Set(BROWSER_PICKUP_DEADLINE=$[${EPOCH}+{{ inbound_ring_seconds }}])
-same => n(wait_browser),Set(BROWSER_CONTACTS=${PJSIP_DIAL_CONTACTS({{ webrtc_user }})})
+{% if local_users | length == 1 %}
+same => n(wait_browser),Set(BROWSER_CONTACTS=${PJSIP_DIAL_CONTACTS({{ local_users[0] }})})
+{% else %}
+same => n(wait_browser),Set(BROWSER_CONTACTS=)
+{% for ep in local_users %}
+same => n,Set(EP_C=${PJSIP_DIAL_CONTACTS({{ ep }})})
+same => n,ExecIf($["${EP_C}"!=""]?Set(BROWSER_CONTACTS=${IF($["${BROWSER_CONTACTS}"!=""]?${BROWSER_CONTACTS}&${EP_C}:${EP_C})}))
+{% endfor %}
+{% endif %}
 same => n,GotoIf($["${BROWSER_CONTACTS}"!=""]?dial_browser)
 same => n,GotoIf($[${EPOCH}>=${BROWSER_PICKUP_DEADLINE}]?unanswered)
 same => n,Wait(1)
@@ -127,6 +137,10 @@ same => n,Set(FILE(/logs/messages.txt,,,a)=IN SMS from ${MESSAGE(from)} at ${STR
 ; from the network; an empty value keeps its argument position so the manager stays compatible
 ; with an engine image built before the fields existed.
 same => n,TrySystem(/usr/local/bin/notify.py sms_in "${MESSAGE(from)}" "${BASE64_ENCODE(${MESSAGE(body)})}" "${MESSAGE_DATA(SMS_CONCAT_REF)}" "${MESSAGE_DATA(SMS_CONCAT_TOTAL)}" "${MESSAGE_DATA(SMS_CONCAT_SEQ)}" "${MESSAGE_DATA(SMS_TP_PID)}" "${MESSAGE_DATA(SMS_TP_DCS)}" "${MESSAGE_DATA(SMS_UDH_HEX)}" "${MESSAGE_DATA(SMS_TPDU_HEX)}" &)
+{% for ext in (external_sip or []) %}
+; Forward inbound SMS to registered external SIP clients (Linphone/Zoiper support SIP MESSAGE).
+same => n,ExecIf($["${PJSIP_DIAL_CONTACTS({{ ext.username }})}"!=""]?MessageSend(pjsip:{{ ext.username }},${MESSAGE(from)}))
+{% endfor %}
 ; The manager stores the text and the WebUI shows it from there. It is not also sent to the
 ; browser softphone as a SIP MESSAGE: the softphone has no handler for one and answered every
 ; such forward with 405 Method Not Allowed.

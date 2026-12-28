@@ -538,10 +538,13 @@ def start_locked(inst, settings, dev_mounts, reason, expected_container_id=None)
     cfg.write_instance_json(rendered_inst, settings)
     _clear_runtime_state(base)
 
+    certs_host_dir = os.path.join(HOST_DATA_DIR, "certs")
+    os.makedirs(os.path.join(DATA_DIR, "certs"), mode=0o700, exist_ok=True)
     volumes = {
         os.path.join(host_base, "instance.json"): {"bind": "/config/instance.json", "mode": "ro"},
         os.path.join(host_base, "logs"): {"bind": "/logs", "mode": "rw"},
         os.path.join(host_base, "run"): {"bind": "/run/mdd-sim-gateway", "mode": "rw"},
+        certs_host_dir: {"bind": "/certs", "mode": "ro"},
         (PCSCD_VOLUME or HOST_PCSCD_DIR): {"bind": "/run/pcscd", "mode": "rw"},
     }
     # The image has no timezone, so every engine log (IKE, Asterisk) was stamped in UTC while

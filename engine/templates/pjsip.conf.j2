@@ -189,3 +189,46 @@ username={{ webrtc_user }}
 password={{ webrtc_password }}
 [{{ webrtc_user }}](aor-local)
 {% endif %}
+
+{% if external_sip %}
+; ================= Authenticated external SIP-TLS clients (Linphone / Zoiper / Groundwire) =================
+[transport-tls]
+type=transport
+protocol=tls
+bind=0.0.0.0:5061
+cert_file={{ sip_tls_cert }}
+priv_key_file={{ sip_tls_key }}
+method=tlsv1_2
+{% if local_ext %}
+{% if not media_relay %}
+external_media_address={{ local_ext }}
+{% endif %}
+external_signaling_address={{ local_ext }}
+{% endif %}
+
+{% for ext in external_sip %}
+[{{ ext.username }}](endpoint-local)
+auth=auth-{{ ext.username }}
+aors={{ ext.username }}
+transport=transport-tls
+ice_support=yes
+{% if ext.srtp == 'sdes' %}
+media_encryption=sdes
+{% elif ext.srtp == 'none' %}
+media_encryption=no
+{% else %}
+media_encryption=sdes
+media_encryption_optimistic=yes
+{% endif %}
+{% if media_relay and media_addr %}
+media_address={{ media_addr }}
+bind_rtp_to_media_address=yes
+{% endif %}
+[auth-{{ ext.username }}](auth-local)
+username={{ ext.username }}
+password={{ ext.password }}
+[{{ ext.username }}](aor-local)
+max_contacts=5
+qualify_frequency=30
+{% endfor %}
+{% endif %}

@@ -38,7 +38,7 @@ from . import (store, engine, status as status_mod, sim, card, notify_push, lpa,
                sysinfo, failover, carrier_id, allowance, cellular_call, sms_pdu, ussd, mms,
                mms_media, mms_staging, mms_transport, softphone_ws, modem_ims, vowifi_support,
                modem_voice, gate, line_offline, contacts, media, clients, authz, vowifi_trace,
-               proxy_health)
+               proxy_health, sip_tls_proxy, linphone_push)
 from .version import VERSION
 from .ami import AmiClient
 from .runtime import RuntimeRegistry
@@ -2743,6 +2743,21 @@ async def _poll_instance_status(inst: dict) -> None:
                 await hub.broadcast({"type": "status", "instance": iid, **stopped})
                 return
         ami = await hub.ami_for(iid, runtime)
+        # Harvest RFC 8599 Linphone push params from live external SIP contacts while registered.
+        ext_users = {
+            str(acc.get("username") or "")
+            for acc in ((inst.get("sip") or {}).get("external") or [])
+            if isinstance(acc, dict) and acc.get("enable") and acc.get("username")
+        }
+        if ext_users and ami and ami.connected:
+            try:
+                contacts_txt = await ami.pjsip_contacts_text()
+                if contacts_txt:
+                    await asyncio.to_thread(
+                        linphone_push.harvest_contacts_from_output,
+                        cfg.DATA_DIR, iid, contacts_txt, ext_users)
+            except Exception as exc:  # noqa
+                log.debug("linphone contact harvest skipped instance=%s: %r", iid, exc)
         st = await status_mod.compute(inst, ami, runtime)
         registration = str((st.get("detail") or {}).get("registration") or "unknown")
         previous = hub.status_cache.get(iid)
@@ -3307,9 +3322,17 @@ async def lifespan(app: FastAPI):
     mms_runner = asyncio.create_task(mms_worker())
     update_poller = asyncio.create_task(update_automation_poller())
     media_task = asyncio.create_task(media_supervisor())
+
+    async def _resolve_engine_ip(line_id: str) -> str | None:
+        rt = await hub.runtime.get(str(line_id))
+        return rt.get("ip") if rt and rt.get("running") else None
+
+    hub.sip_tls_proxy = sip_tls_proxy.SipTlsProxyManager(_resolve_engine_ip)
+    await hub.sip_tls_proxy.reconcile(cfg.list_instances())
     for iid in recovered_modem_lines:
         asyncio.create_task(_auto_start_hotplugged_line(iid))
     yield
+    await hub.sip_tls_proxy.close()
     poller.cancel()
     monitor.cancel()
     sms_poller.cancel()
@@ -6274,6 +6297,8 @@ async def api_instance_upsert(body: dict):
         # fingerprint excludes line names, so publishing this metadata does not reload sing-box
         # or disturb the line either.
         egress.publish()
+    if hasattr(hub, "sip_tls_proxy"):
+        await hub.sip_tls_proxy.reconcile(cfg.list_instances())
     safe = {k: v for k, v in inst.items() if k not in ("pin", "carrier_identity")}
     safe["applied"] = applied      # true => config was re-applied to the running engine
     return safe
@@ -8303,6 +8328,95 @@ def api_softphone(iid: str, request: Request):
     }
 
 
+@app.get("/api/instances/{iid}/external-sip")
+def api_external_sip(iid: str, request: Request):
+    """Connection info for external SIP-TLS clients (Linphone / Zoiper / Groundwire)."""
+    inst = cfg.get_instance(str(iid))
+    if not inst:
+        raise HTTPException(404, "no such instance")
+    settings = cfg.get_settings()
+    sip = inst.get("sip") or {}
+    accounts = cfg.normalize_external_sip(sip.get("external"))
+    ports = inst.get("ports") or {}
+    tls_port = int(ports.get("sip_tls") or (5061 + int(inst.get("index", 0)) * 10))
+    req_host = (request.headers.get("host") or "").split(":")[0] or request.url.hostname or ""
+    host = cfg.advertise_address(settings) or req_host
+    cached = linphone_push.load_cached_contacts(cfg.DATA_DIR, str(iid))
+    proxy_ports = hub.sip_tls_proxy.active_ports() if hasattr(hub, "sip_tls_proxy") else {}
+    turn_info = None
+    mstate = media.load_state()
+    if media.mode(mstate) == media.RELAY and mstate.get("secret"):
+        turn_host = str(mstate.get("public_host") or req_host or host).strip()
+        turn_port = int(mstate.get("public_port") or mstate.get("port") or media.DEFAULT_PORT)
+        # 180-day static TURN credential signed with coturn's static-auth-secret for native SIP apps.
+        creds = media.credentials(f"sip-{iid}", str(mstate["secret"]), ttl=180 * 24 * 3600)
+        turn_info = {
+            "server": f"{turn_host}:{turn_port}",
+            "username": creds["username"],
+            "credential": creds["credential"],
+            "expires": creds["expires"],
+        }
+    return {
+        "host": host,
+        "port": tls_port,
+        "transport": "TLS",
+        "proxy_listening": str(iid) in proxy_ports,
+        "accounts": [
+            {
+                "enable": bool(a.get("enable")),
+                "username": a["username"],
+                "password": a["password"],
+                "srtp": a.get("srtp", "optional"),
+                "linphone_push": {
+                    "enabled": bool((a.get("linphone_push") or {}).get("enabled")),
+                    "from_uri": (a.get("linphone_push") or {}).get("from_uri", ""),
+                    "has_api_key": bool((a.get("linphone_push") or {}).get("api_key")),
+                    "cached_contact": bool(cached.get(a["username"])),
+                    "cached_provider": (cached.get(a["username"]) or {}).get("pn_provider", ""),
+                    "cached_at": (cached.get(a["username"]) or {}).get("updated_at"),
+                },
+            }
+            for a in accounts
+        ],
+        "turn": turn_info,
+    }
+
+
+@app.post("/api/instances/{iid}/external-sip/linphone-push/test")
+async def api_linphone_push_test(iid: str, body: dict | None = None):
+    inst = cfg.get_instance(str(iid))
+    if not inst:
+        raise HTTPException(404, "no such instance")
+    accounts = cfg.normalize_external_sip((inst.get("sip") or {}).get("external"))
+    username = str((body or {}).get("username") or "").strip()
+    target = next((a for a in accounts if (not username or a["username"] == username)), None)
+    if not target:
+        raise HTTPException(400, "save an external SIP account before testing push")
+    push_cfg = dict(target.get("linphone_push") or {})
+    if body:
+        for k in ("api_key", "from_uri", "push_url"):
+            if str(body.get(k) or "").strip():
+                push_cfg[k] = str(body[k]).strip()
+    # Try one fresh AMI harvest before reading the cache.
+    ami = await hub.ami_for(str(iid))
+    if ami and ami.connected:
+        txt = await ami.pjsip_contacts_text()
+        if txt:
+            await asyncio.to_thread(
+                linphone_push.harvest_contacts_from_output,
+                cfg.DATA_DIR, str(iid), txt, {target["username"]})
+    cached = linphone_push.load_cached_contacts(cfg.DATA_DIR, str(iid)).get(target["username"])
+    if not cached:
+        raise HTTPException(400, "No cached Linphone push token yet; register Linphone once first")
+    try:
+        return await asyncio.to_thread(
+            linphone_push.send_push, push_cfg, cached, f"test-{int(time.time())}")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
 @app.get("/api/media")
 def api_media():
     """The media mode and the relay's state, for display. The mode is switched by the
@@ -8570,6 +8684,7 @@ async def api_engine_event(payload: dict):
                 if len(hub._pushed_calls) > 512:      # bound the dedupe set
                     hub._pushed_calls = set(list(hub._pushed_calls)[-256:])
                 _dispatch_push(notify_push.EV_INCOMING_CALL, iid, rec.get("peer") or peer)
+                asyncio.create_task(_dispatch_linphone_push(iid, f"call-{cid}"))
     elif event == "call_out" and args:
         rec = store.add_call(iid, "out", args[0], status="dialing")
         await hub.broadcast({"type": "call", "instance": iid, "call": rec})
@@ -8744,6 +8859,21 @@ async def push_status(iid: str):
     try:
         runtime = await hub.runtime.get(iid)
         ami = await hub.ami_for(iid, runtime)
+        # Harvest RFC 8599 Linphone push params from live external SIP contacts while registered.
+        ext_users = {
+            str(acc.get("username") or "")
+            for acc in ((inst.get("sip") or {}).get("external") or [])
+            if isinstance(acc, dict) and acc.get("enable") and acc.get("username")
+        }
+        if ext_users and ami and ami.connected:
+            try:
+                contacts_txt = await ami.pjsip_contacts_text()
+                if contacts_txt:
+                    await asyncio.to_thread(
+                        linphone_push.harvest_contacts_from_output,
+                        cfg.DATA_DIR, iid, contacts_txt, ext_users)
+            except Exception as exc:  # noqa
+                log.debug("linphone contact harvest skipped instance=%s: %r", iid, exc)
         st = await status_mod.compute(inst, ami, runtime)
         st = _with_status_activity(
             iid, apply_health(iid, inst, st, runtime.get("container_id")))
@@ -8824,6 +8954,29 @@ def _dispatch_push(event: str, iid: str, source: str, text: str | None = None):
         return
     asyncio.create_task(
         asyncio.to_thread(notify_push.dispatch, settings, event, inst, source, text))
+
+
+async def _dispatch_linphone_push(iid: str, call_id: str) -> None:
+    """Wake backgrounded iOS/Android Linphone clients via Belledonne FlexiAPI on call_in."""
+    inst = cfg.get_instance(str(iid))
+    if not inst:
+        return
+    accounts = cfg.normalize_external_sip((inst.get("sip") or {}).get("external"))
+    cached = await asyncio.to_thread(linphone_push.load_cached_contacts, cfg.DATA_DIR, str(iid))
+    for acc in accounts:
+        if not acc.get("enable"):
+            continue
+        lp = acc.get("linphone_push") or {}
+        if not (lp.get("enabled") and lp.get("api_key") and lp.get("from_uri")):
+            continue
+        contact = cached.get(acc["username"])
+        if not contact:
+            continue
+        try:
+            res = await asyncio.to_thread(linphone_push.send_push, lp, contact, call_id)
+            log.info("linphone push line=%s user=%s -> HTTP %s", iid, acc["username"], res.get("status_code"))
+        except Exception as exc:  # noqa
+            log.warning("linphone push line=%s user=%s failed: %s", iid, acc["username"], exc)
 
 
 

@@ -162,6 +162,21 @@ class AmiClient:
             log.debug("active channel count error: %r", exc)
             return None
 
+    async def pjsip_contacts_text(self) -> str:
+        """Return `pjsip show contacts` CLI output (used to harvest RFC 8599 push params)."""
+        if not self.connected:
+            return ""
+        try:
+            res = await self._action(
+                {"Action": "Command", "Command": "pjsip show contacts"}, timeout=3.0)
+            parts = []
+            for message in (res if isinstance(res, list) else [res]):
+                parts.append(str(message.get("Output") or message.get("content") or ""))
+            return "\n".join(parts)
+        except Exception as exc:  # noqa
+            log.debug("pjsip contacts error: %r", exc)
+            return ""
+
     async def send_sms(self, to: str, body: str) -> dict:
         if not self.connected:
             return {"ok": False, "error": "AMI not connected"}

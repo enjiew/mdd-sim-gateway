@@ -617,9 +617,8 @@ def load() -> dict:
         out["instances"] = deepcopy(data.get("instances", {}))
         for inst in out["instances"].values():
             inst["debug"] = {**(inst.get("debug") or {}), "asterisk": False}
-            # Browser WebRTC remains available through the authenticated Web UI, but the
-            # the product never provisions standalone SIP accounts.
-            (inst.setdefault("sip", {}))["external"] = []
+            sip_cfg = inst.setdefault("sip", {})
+            sip_cfg["external"] = normalize_external_sip(sip_cfg.get("external"))
         out["internal"] = data.get("internal", {})
         _loaded = (file_key, deepcopy(out))
         return out
@@ -916,9 +915,8 @@ def _upsert_instance_locked(inst: dict, unique_name: bool = False) -> dict:
     # Ensure a STABLE WebRTC softphone credential (used by both the Asterisk config and
     # the softphone provisioning endpoint — they must match).
     sip = merged.setdefault("sip", {})
-    # Ignore stale clients and hand-written API requests that try to restore remote SIP
-    # accounts. Only the authenticated browser softphone endpoint is rendered.
-    sip["external"] = []
+    prev_external = ((existing.get("sip") or {}).get("external") or [])
+    sip["external"] = normalize_external_sip(sip.get("external"), existing=prev_external)
     # Normalise the User-Agent on the way in so the saved line reads back exactly what it
     # presents to the carrier; sanitising only at render time would show the operator text
     # that pjsip.conf never receives. render_instance_json sanitises again for configs that
@@ -1012,6 +1010,61 @@ def card_auto_create_suppressed(iccid: str) -> bool:
         return False
     suppressed = (load().get("internal") or {}).get("suppressed_cards") or []
     return _card_fingerprint(iccid) in suppressed
+
+
+MAX_EXTERNAL_SIP_ACCOUNTS = 3
+_RESERVED_SIP_USERS = frozenset({"webrtc", "volte_ims", "transport-ws", "transport-tls", "global", "system"})
+_EXT_SIP_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+
+
+def normalize_external_sip(raw_list, existing: list[dict] | None = None) -> list[dict]:
+    """Normalize per-line external SIP-TLS accounts (max 3, safe usernames, strong passwords)."""
+    if not isinstance(raw_list, list):
+        return []
+    prev_by_user = {
+        str(item.get("username") or ""): item
+        for item in (existing or []) if isinstance(item, dict) and item.get("username")
+    }
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        user = str(item.get("username") or "").strip()
+        if not user or user.lower() in _RESERVED_SIP_USERS or not _EXT_SIP_USER_RE.fullmatch(user):
+            continue
+        if user.lower() in seen:
+            continue
+        seen.add(user.lower())
+        prev = prev_by_user.get(user) or {}
+        password = str(item.get("password") or "").strip() or str(prev.get("password") or "").strip()
+        if not password:
+            password = secrets.token_urlsafe(12)
+        srtp = str(item.get("srtp") or "optional").strip().lower()
+        if srtp not in ("sdes", "optional", "none"):
+            srtp = "optional"
+        lp_raw = item.get("linphone_push") if isinstance(item.get("linphone_push"), dict) else {}
+        prev_lp = prev.get("linphone_push") if isinstance(prev.get("linphone_push"), dict) else {}
+        lp_key = str(lp_raw.get("api_key") or "").strip()
+        if not lp_key and lp_raw.get("api_key") is None:
+            lp_key = str(prev_lp.get("api_key") or "").strip()
+        linphone_push = {
+            "enabled": bool(lp_raw.get("enabled", False)),
+            "api_key": lp_key,
+            "from_uri": str(lp_raw.get("from_uri") or "").strip(),
+            "push_url": str(lp_raw.get("push_url") or "https://subscribe.linphone.org/api/push_notification").strip(),
+        }
+        out.append({
+            "enable": bool(item.get("enable", True)),
+            "username": user,
+            "password": password,
+            "srtp": srtp,
+            "transport": "tls",
+            "linphone_push": linphone_push,
+        })
+        if len(out) >= MAX_EXTERNAL_SIP_ACCOUNTS:
+            break
+    return out
 
 
 def normalize_imei(imei: str) -> str:
@@ -1311,7 +1364,16 @@ def _render_instance_json(inst: dict, settings: dict) -> dict:
         # rtp_end to the published span rather than the (larger) block-allocation rtp_end.
         "rtp_end": min(ports["rtp_end"], ports["rtp_start"] + rtp_span(ports) - 1),
         "sip": {
-            "external": [],
+            "external": [
+                {
+                    "username": acc["username"],
+                    "password": acc["password"],
+                    "srtp": acc.get("srtp", "optional"),
+                }
+                for acc in normalize_external_sip(sip.get("external"))
+                if acc.get("enable")
+            ],
+            "sip_tls_port": int(ports.get("sip_tls", 5061)),
             "advertise_address": advertise_address(settings),
             # ICE host-candidate mappings require an IP literal even when PJSIP itself uses
             # the public TLS domain for signaling and SDP rewriting.

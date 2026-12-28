@@ -249,6 +249,8 @@ export const api = {
   cellularCallStatus: (id) => j('GET', `/api/instances/${id}/cellular-call/status`),
   cellularCallHangup: (id) => j('POST', `/api/instances/${id}/cellular-call/hangup`, {}),
   softphone: (id) => j('GET', `/api/instances/${id}/softphone`),
+  externalSip: (id) => j('GET', `/api/instances/${id}/external-sip`),
+  testLinphonePush: (id, body) => j('POST', `/api/instances/${id}/external-sip/linphone-push/test`, body || {}),
   // Call media mode and the relay's state; read-only, switched by the installer.
   media: () => j('GET', '/api/media'),
 
