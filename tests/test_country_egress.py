@@ -136,6 +136,37 @@ class SubscriptionNodeConversionTests(unittest.TestCase):
             self.assertNotIn(absent, outbound.get("tls", {}))
             self.assertNotIn(absent, outbound)
 
+    def test_anytls_clash_node_and_share_link_convert_for_singbox(self):
+        from host.mdd_orchestrator import clash_node_supports_udp, outbound_supports_udp
+        clash_node = {
+            "name": "UK AnyTLS 01", "type": "anytls", "server": "uk.example.net", "port": 443,
+            "password": "pw", "sni": "sni.example.net", "skip-cert-verify": True,
+            "client-fingerprint": "chrome", "alpn": ["h2"],
+            "idle-session-check-interval": 30, "idle-session-timeout": 60, "min-idle-session": 5,
+            "udp": True,
+        }
+        self.assertTrue(clash_node_supports_udp(clash_node))
+        out = clash_outbound(clash_node, "exit-gb")
+        self.assertTrue(outbound_supports_udp(out))
+        self.assertEqual(out["type"], "anytls")
+        self.assertEqual(out["password"], "pw")
+        self.assertEqual(out["idle_session_check_interval"], "30s")
+        self.assertEqual(out["idle_session_timeout"], "60s")
+        self.assertEqual(out["min_idle_session"], 5)
+        self.assertEqual(out["tls"], {
+            "enabled": True, "server_name": "sni.example.net", "insecure": True,
+            "alpn": ["h2"], "utls": {"enabled": True, "fingerprint": "chrome"},
+        })
+
+        link_out = parse_manual_outbound(
+            "anytls://secret@uk.example.net:8443/?sni=edge.example.net&insecure=1&fp=safari&alpn=h2#UK",
+            "exit-gb")
+        self.assertEqual(link_out["type"], "anytls")
+        self.assertEqual(link_out["server_port"], 8443)
+        self.assertEqual(link_out["tls"]["server_name"], "edge.example.net")
+        self.assertEqual(link_out["tls"]["utls"]["fingerprint"], "safari")
+        self.assertEqual(link_out["tls"]["alpn"], ["h2"])
+
 
 class PastedNodeTests(unittest.TestCase):
     """A node handed over as a share link must work without hand-conversion."""

@@ -248,6 +248,10 @@ def parse_share_link(url: str) -> dict:
             node["obfs-password"] = unquote(
                 query.get("obfs-password") or query.get("obfs_password")
                 or query.get("obfsParam") or "")
+    elif scheme == "anytls":
+        node.update({"type": "anytls", "password": userinfo, "network": "tcp"})
+        if query.get("fp") or query.get("fingerprint"):
+            node["client-fingerprint"] = query.get("fp") or query.get("fingerprint")
     else:
         raise ValueError(f"unsupported node link scheme {scheme or text[:12]!r}")
     # alpn belongs to the TLS layer every one of these protocols shares; it used to be read
@@ -300,7 +304,7 @@ def parse_manual_outbound(value, tag: str) -> dict:
     return outbound
 
 
-UDP_PROXY_TYPES = {"ss", "shadowsocks", "trojan", "vless", "vmess", "hysteria2", "hy2"}
+UDP_PROXY_TYPES = {"ss", "shadowsocks", "trojan", "vless", "vmess", "hysteria2", "hy2", "anytls"}
 # Carrier ePDG names rotate their A record every ~30 seconds. Routing only the newest answer
 # pulls the route out from under a tunnel that is still talking to the previous address, which
 # drops that traffic onto the host default route — the wrong country, and the carrier drops the
@@ -499,7 +503,7 @@ def outbound_supports_udp(outbound: dict) -> bool:
     if kind == "socks":
         return str(outbound.get("version") or "5") == "5"
     return kind in {"shadowsocks", "trojan", "vless", "vmess", "hysteria", "hysteria2",
-                    "tuic", "wireguard"}
+                    "tuic", "wireguard", "anytls"}
 
 
 def clash_outbound(node: dict, tag: str) -> dict:
@@ -529,9 +533,25 @@ def clash_outbound(node: dict, tag: str) -> dict:
     elif kind in ("hysteria2", "hy2"):
         base["type"] = "hysteria2"
         base["password"] = node.get("password") or node.get("auth", "")
+    elif kind == "anytls":
+        base["type"] = "anytls"
+        base["password"] = node.get("password", "")
+        for clash_key, sb_key in (
+            ("idle-session-check-interval", "idle_session_check_interval"),
+            ("idle-session-timeout", "idle_session_timeout"),
+        ):
+            val = node.get(clash_key)
+            if val is not None and str(val).strip() != "":
+                raw = str(val).strip()
+                base[sb_key] = f"{raw}s" if raw.isdigit() else raw
+        if node.get("min-idle-session") is not None:
+            try:
+                base["min_idle_session"] = int(node["min-idle-session"])
+            except (TypeError, ValueError):
+                pass
     else:
         raise ValueError(f"unsupported subscription node type {kind!r}")
-    if node.get("tls") is True or kind in ("trojan", "hysteria2", "hy2"):
+    if node.get("tls") is True or kind in ("trojan", "hysteria2", "hy2", "anytls"):
         tls = {"enabled": True,
                "server_name": node.get("servername") or node.get("sni") or node["server"],
                "insecure": bool(node.get("skip-cert-verify", False))}

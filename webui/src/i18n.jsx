@@ -130,7 +130,7 @@ const zh = {
   'Plain RTP (Unencrypted)': '明文 RTP（不加密）',
   'SIP password': 'SIP 密码',
   'Auto-generated on save if blank': '留空保存时自动生成强密码',
-  'Hide': '隐藏', 'Show': '显示', 'Generate': '随机生成', 'Copy': '复制',
+  'Hide': '隐藏', 'Show': '显示', 'Generate': '随机生成',
   'SIP-TLS server': 'SIP-TLS 地址',
   'Linphone lock-screen push (Free FlexiAPI)': 'Linphone 锁屏推送唤醒（免费 FlexiAPI）',
   'Wake App Store Linphone on iOS lock screen using a free sip.linphone.org FlexiAPI key (subscribe.linphone.org → My Account → API Key).': '使用免费 sip.linphone.org 账号的 FlexiAPI Key（在 subscribe.linphone.org → My Account → API Key 生成），锁屏时直接通过苹果 PushKit 唤醒 App Store 正版 Linphone 弹原生来电。',
