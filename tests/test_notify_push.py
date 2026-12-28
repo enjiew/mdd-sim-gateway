@@ -589,3 +589,49 @@ class UnrecoverableLineNotificationTests(unittest.TestCase):
             {"events": {notify_push.EV_LINE_UNRECOVERABLE: False}}
         )[notify_push.EV_LINE_UNRECOVERABLE])
         self.assertTrue(notify_push._events_enabled({})[notify_push.EV_LINE_UNRECOVERABLE])
+
+
+class BarkNotificationTests(unittest.TestCase):
+    def test_extract_otp_finds_cn_and_en_codes(self):
+        self.assertEqual(notify_push.extract_otp("您的验证码是 849201，5分钟有效"), "849201")
+        self.assertEqual(notify_push.extract_otp("Your verification code: 5319."), "5319")
+        self.assertEqual(notify_push.extract_otp("774210 is your login OTP"), "774210")
+        self.assertEqual(notify_push.extract_otp("Welcome to UK mobile 2026."), "")
+
+    def test_normalize_bark_endpoint_accepts_pasted_url(self):
+        url, key = notify_push.normalize_bark_endpoint({
+            "server_url": "https://api.day.app",
+            "device_key": "https://bark.example.test/SampleDeviceKey123456/",
+        })
+        self.assertEqual(url, "https://bark.example.test/push")
+        self.assertEqual(key, "SampleDeviceKey123456")
+
+    @patch("control.app.notify_push.requests.post")
+    def test_send_bark_incoming_call_and_sms(self, post):
+        response = MagicMock()
+        response.status_code = 200
+        response.json.return_value = {"code": 200, "message": "success"}
+        post.return_value = response
+
+        cfg = {
+            "enabled": True, "server_url": "https://api.day.app",
+            "device_key": "TestKey1234567890",
+            "web_base_url": "https://sim.example.test",
+            "call_ring_continuous": True, "extract_otp": True,
+        }
+        call_payload = build_payload(EV_INCOMING_CALL, {"id": 1, "name": "UK"}, "+447000", None)
+        res = notify_push.send_bark(cfg, call_payload)
+        self.assertEqual(res["status_code"], 200)
+        sent_call = post.call_args.kwargs["json"]
+        self.assertEqual(sent_call["call"], "1")
+        self.assertEqual(sent_call["level"], "timeSensitive")
+        self.assertEqual(sent_call["url"], "https://sim.example.test/#/calls")
+
+        sms_payload = build_payload(EV_INCOMING_SMS, {"id": 1, "name": "UK"}, "10086",
+                                    "Your OTP code is 492817")
+        notify_push.send_bark(cfg, sms_payload)
+        sent_sms = post.call_args.kwargs["json"]
+        self.assertNotIn("call", sent_sms)
+        self.assertEqual(sent_sms["copy"], "492817")
+        self.assertEqual(sent_sms["autoCopy"], "1")
+        self.assertEqual(sent_sms["url"], "https://sim.example.test/#/messages")

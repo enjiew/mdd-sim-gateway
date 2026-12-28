@@ -187,7 +187,7 @@ def _events_enabled(chan: dict) -> dict:
 def has_enabled_channel(settings: dict, event: str) -> bool:
     standard = any(bool((settings.get(key) or {}).get("enabled"))
                and bool(_events_enabled(settings.get(key) or {}).get(event))
-               for key in ("webhook", "telegram", "pushplus"))
+               for key in ("webhook", "telegram", "pushplus", "bark"))
     return standard or any(
         bool(channel.get("enabled")) and bool(_events_enabled(channel).get(event))
         for channel in feishu_channels(settings.get("feishu") or {})
@@ -581,6 +581,105 @@ def send_feishu(cfg: dict, payload: dict) -> dict:
     return {"ok": True, "status_code": response.status_code}
 
 
+_OTP_KEYWORD_RE = re.compile(
+    r"(?:验证码|校验码|动态码|安全码|確認碼|驗證碼|verification\s*code|passcode|otp|code|pin)"
+    r"(?:\s+(?:code|number|no\.?|is|are)){0,3}[\s:：为是\-—#【\[「(]{0,6}(\d{4,8})\b",
+    re.IGNORECASE,
+)
+_OTP_TRAILING_RE = re.compile(
+    r"\b(\d{4,8})\b[^\d\n]{0,16}(?:验证码|校验码|动态码|安全码|is your|verification|code|otp)",
+    re.IGNORECASE,
+)
+
+
+def extract_otp(text: str) -> str:
+    """Extract a likely 4-8 digit SMS verification code for Bark one-tap copy."""
+    raw = str(text or "")
+    for pattern in (_OTP_KEYWORD_RE, _OTP_TRAILING_RE):
+        match = pattern.search(raw)
+        if match:
+            return match.group(1)
+    return ""
+
+
+def normalize_bark_endpoint(cfg: dict) -> tuple[str, str]:
+    """Resolve (push_url, device_key), tolerating a pasted full https://api.day.app/<key>/ URL."""
+    server_url = str(cfg.get("server_url") or "https://api.day.app").strip().rstrip("/")
+    device_key = str(cfg.get("device_key") or "").strip().strip("/")
+    if device_key.lower().startswith(("http://", "https://")):
+        # User pasted their full Bark URL into the key box; split cleanly.
+        m = re.match(r"^(https?://[^/?#]+)/([^/?#]+)", device_key, re.IGNORECASE)
+        if m:
+            server_url = m.group(1).rstrip("/")
+            device_key = m.group(2).strip()
+    if not re.match(r"^https?://[^/\s]+", server_url, re.IGNORECASE):
+        raise ValueError("Bark server URL must start with http:// or https://")
+    if not device_key or any(ch in device_key for ch in " \t\r\n/?#"):
+        raise ValueError("Bark device key is required")
+    push_url = server_url if server_url.endswith("/push") else f"{server_url}/push"
+    return push_url, device_key
+
+
+def build_bark_request(cfg: dict, payload: dict) -> tuple[str, dict]:
+    """Build (push_url, json_body) for Bark's official JSON push API."""
+    push_url, device_key = normalize_bark_endpoint(cfg)
+    message = build_notification_message(payload, cfg)
+    event = str(payload.get("event") or "")
+    body: dict[str, Any] = {
+        "device_key": device_key,
+        "title": message["title"],
+        "body": message["content"] or message["title"],
+        "group": str(cfg.get("group") or "MDD Sim Gateway").strip() or "MDD Sim Gateway",
+    }
+    web_base = str(cfg.get("web_base_url") or "").strip().rstrip("/")
+    if web_base and not re.match(r"^https?://", web_base, re.IGNORECASE):
+        web_base = ""
+    if event == EV_INCOMING_CALL:
+        body["level"] = "timeSensitive"
+        if cfg.get("call_ring_continuous", True):
+            body["call"] = "1"
+        sound = str(cfg.get("call_sound") or "multiwayinvitation").strip()
+        if sound:
+            body["sound"] = sound
+        if web_base:
+            body["url"] = f"{web_base}/#/calls"
+    elif event == EV_INCOMING_SMS:
+        body["level"] = "timeSensitive"
+        sound = str(cfg.get("sms_sound") or "anticipate").strip()
+        if sound:
+            body["sound"] = sound
+        if cfg.get("extract_otp", True):
+            otp = extract_otp(str(payload.get("text") or ""))
+            if otp:
+                body["copy"] = otp
+                body["autoCopy"] = "1"
+        if web_base:
+            body["url"] = f"{web_base}/#/messages"
+    elif event in (EV_MISSED_CALL, EV_VOICEMAIL):
+        body["level"] = "timeSensitive"
+        if web_base:
+            body["url"] = f"{web_base}/#/calls"
+    elif web_base:
+        body["url"] = web_base
+    return push_url, body
+
+
+def send_bark(cfg: dict, payload: dict) -> dict:
+    """Send one iOS notification via Bark JSON API (/push)."""
+    push_url, body = build_bark_request(cfg, payload)
+    try:
+        response = requests.post(push_url, json=body, timeout=_TIMEOUT)
+        response.raise_for_status()
+        result = response.json()
+    except requests.RequestException:
+        raise RuntimeError("Bark request failed") from None
+    except ValueError:
+        raise RuntimeError("Bark returned an invalid response") from None
+    if not isinstance(result, dict) or str(result.get("code") or "") != "200":
+        raise RuntimeError("Bark rejected the message")
+    return {"ok": True, "status_code": response.status_code}
+
+
 def _telegram_headline(icon: str, text: str) -> str:
     """Telegram's own first line. The icon stays leftmost — it is what makes the event type
     scannable in a chat list — and the brand follows it, for the same reason the titles carry
@@ -809,6 +908,9 @@ def dispatch(settings: dict, event: str, instance: dict, source: str, text: str 
         pp = settings.get("pushplus") or {}
         if pp.get("enabled") and _events_enabled(pp).get(event):
             deliveries.append(("pushplus", send_pushplus, pp))
+        bk = settings.get("bark") or {}
+        if bk.get("enabled") and _events_enabled(bk).get(event):
+            deliveries.append(("bark", send_bark, bk))
         for position, fs in enumerate(feishu_channels(settings.get("feishu") or {}), start=1):
             if (fs.get("enabled") and _events_enabled(fs).get(event)
                     and any(feishu_channel_matches(fs, iid) for iid in

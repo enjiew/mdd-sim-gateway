@@ -219,6 +219,22 @@ DEFAULTS = {
                        "keepalive_result": True, "balance_low": True,
                        "software_update": True},
         },
+        "bark": {
+            "enabled": False,
+            "server_url": "https://api.day.app",
+            "device_key": "",
+            "group": "MDD Sim Gateway",
+            "call_ring_continuous": True,
+            "call_sound": "multiwayinvitation",
+            "sms_sound": "anticipate",
+            "web_base_url": "",
+            "extract_otp": True,
+            "message_templates": {},
+            "events": {"incoming_sms": True, "incoming_call": True,
+                       "missed_call": True, "voicemail_received": True,
+                       "keepalive_result": True, "balance_low": True,
+                       "software_update": True},
+        },
         "security": {
             "https_only": True,
             "trusted_proxies": [],
@@ -397,7 +413,7 @@ def load() -> dict:
                                     **(data.get("settings", {}).get("debug", {}))}
         # notification channels: merge one level deep (like tls/retry) so a saved config that
         # predates these keys — or omits the nested `events` map — still gets full defaults.
-        for key in ("webhook", "telegram", "pushplus", "feishu"):
+        for key in ("webhook", "telegram", "pushplus", "feishu", "bark"):
             saved = data.get("settings", {}).get(key, {}) or {}
             merged = {**DEFAULTS["settings"][key], **saved}
             merged["events"] = {**DEFAULTS["settings"][key]["events"],
