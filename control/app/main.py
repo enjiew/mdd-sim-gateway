@@ -5575,6 +5575,8 @@ def api_put_settings(body: dict):
             raise HTTPException(400, "new-device defaults must be boolean")
     if "proxy_udp_check" in body and not isinstance(body["proxy_udp_check"], bool):
         raise HTTPException(400, "proxy UDP check must be true or false")
+    if "call_recording_enabled" in body and not isinstance(body["call_recording_enabled"], bool):
+        raise HTTPException(400, "call recording setting must be true or false")
     if "line_offline_notify_minutes" in body:
         minutes = body.get("line_offline_notify_minutes")
         if isinstance(minutes, bool) or not isinstance(minutes, int) \
@@ -8048,6 +8050,89 @@ async def api_voicemails_delete(iid: str, body: dict):
     return {"deleted": len(paths)}
 
 
+# ----------------------------- Call recordings -----------------------------
+def _recording_file(iid: str, relative: str) -> str | None:
+    root = os.path.realpath(os.path.join(cfg.DATA_DIR, "instances", str(iid), "logs", "recordings"))
+    rel = str(relative or "").lstrip("/")
+    if rel.startswith("recordings/"):
+        rel = rel[len("recordings/"):]
+    if not rel or "/" in rel or "\\" in rel or rel in (".", ".."):
+        return None
+    full = os.path.realpath(os.path.join(root, rel))
+    if not full.startswith(root + os.sep):
+        return None
+    return full
+
+
+def _wav_duration_seconds(full: str) -> int:
+    import wave
+    try:
+        with wave.open(full, "rb") as wf:
+            rate = wf.getframerate()
+            frames = wf.getnframes()
+            if rate > 0:
+                return max(0, int(round(frames / float(rate))))
+    except Exception:
+        pass
+    return 0
+
+
+def _recording_view(row: dict) -> dict:
+    return {
+        "id": row["id"], "instance": row["instance"], "call_id": row.get("call_id"),
+        "direction": row.get("direction", "in"), "peer": row.get("peer", ""),
+        "ts": row["ts"], "duration_seconds": row.get("duration_seconds", 0),
+        "size_bytes": row.get("size_bytes", 0),
+    }
+
+
+def _remove_recording_files(iid: str, paths: list[str]) -> None:
+    for relative in paths:
+        full = _recording_file(iid, relative)
+        if not full:
+            continue
+        try:
+            os.remove(full)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log.debug("could not remove call recording %s: %r", relative, exc)
+
+
+@app.get("/api/instances/{iid}/recordings")
+def api_call_recordings(iid: str):
+    _allowance_instance(iid)
+    return {"recordings": [_recording_view(r) for r in store.list_call_recordings(str(iid))]}
+
+
+@app.get("/api/instances/{iid}/recordings/{rid}/audio")
+def api_call_recording_audio(iid: str, rid: int, download: bool = False):
+    _allowance_instance(iid)
+    row = store.get_call_recording(str(iid), int(rid))
+    if not row:
+        raise HTTPException(404, "no such recording")
+    full = _recording_file(str(iid), row["path"])
+    if not full or not os.path.isfile(full):
+        raise HTTPException(404, "the recording is no longer on disk")
+    safe_peer = re.sub(r"[^0-9A-Za-z+_-]+", "", str(row.get("peer") or "")) or "call"
+    filename = f"call-{row.get('direction', 'in')}-{safe_peer}-{row.get('ts', rid)}.wav"
+    disposition = f'attachment; filename="{filename}"' if download else "inline"
+    return FileResponse(full, media_type="audio/wav",
+                        headers={"Content-Disposition": disposition})
+
+
+@app.post("/api/instances/{iid}/recordings/delete")
+async def api_call_recordings_delete(iid: str, body: dict):
+    _allowance_instance(iid)
+    ids = None if (body or {}).get("all") else [int(i) for i in (body or {}).get("ids") or []]
+    if ids is not None and not ids:
+        raise HTTPException(422, "provide ids or all:true")
+    paths = await asyncio.to_thread(store.delete_call_recordings, str(iid), ids)
+    await asyncio.to_thread(_remove_recording_files, str(iid), paths)
+    await hub.broadcast({"type": "call_recording", "instance": str(iid), "deleted": len(paths)})
+    return {"deleted": len(paths)}
+
+
 # ----------------------------- Calls -----------------------------
 @app.get("/api/instances/{iid}/calls")
 def api_calls(iid: str):
@@ -8563,6 +8648,36 @@ async def api_engine_event(payload: dict):
                        f"来自 {peer or '未知号码'} 的语音留言，时长 {minutes}:{secs:02d}。"
                        "请在控制台收听。")
         return {"ok": True, "voicemail": rec["id"]}
+    elif event == "call_recording" and len(args) >= 3:
+        direction = args[0] if args[0] in ("in", "out") else "in"
+        peer = args[1] or ""
+        raw = args[2] or ""
+        relative = str(raw).split("/logs/", 1)[-1].lstrip("/")
+        if not relative.startswith("recordings/"):
+            relative = os.path.join("recordings", os.path.basename(relative))
+        full = _recording_file(iid, relative)
+        if not full or not os.path.isfile(full):
+            return {"ok": True, "dropped": "not_found"}
+        size = os.path.getsize(full)
+        # Unanswered/unbridged calls may still leave a 44-byte WAV header stub; drop stubs.
+        if size <= 1024:
+            try:
+                os.remove(full)
+            except OSError:
+                pass
+            return {"ok": True, "dropped": "empty_recording"}
+        seconds = await asyncio.to_thread(_wav_duration_seconds, full)
+        rec, evicted = await asyncio.to_thread(
+            store.add_call_recording, iid, direction, peer, relative, seconds, size)
+        if evicted:
+            await asyncio.to_thread(_remove_recording_files, iid, evicted)
+        call = await asyncio.to_thread(
+            store.link_recording_to_call, iid, direction, peer, rec["id"])
+        view = _recording_view({**rec, "call_id": call["id"] if call else rec.get("call_id")})
+        await hub.broadcast({"type": "call_recording", "instance": iid, "recording": view})
+        if call:
+            await hub.broadcast({"type": "call", "instance": iid, "call": call})
+        return {"ok": True, "recording": rec["id"]}
     elif event == "ussd" and args:
         # A carrier answers a service code in signalling rather than audio (T-Mobile puts it
         # on the BYE), so this is reported by a hangup handler on the carrier's own leg —

@@ -32,6 +32,7 @@ app_dial.so                        # Dial() — both call legs
 app_exec.so                        # TryExec(), ExecIf()
 app_playback.so                    # Playback() — voicemail beep prompt
 app_record.so                      # Record() — voicemail, writes .wav to bind-mounted /logs
+app_mixmonitor.so                  # MixMonitor() — server-side answered call recording to /logs/recordings
 app_stack.so                       # Return() — ends the h/hangup-handler routines cleanly
 app_system.so                      # TrySystem() — every notify.py hook (8 call sites)
 app_waitforprecondition.so         # WaitForPrecondition() — 3GPP preconditions, sysmocom fork

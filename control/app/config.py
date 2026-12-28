@@ -130,6 +130,9 @@ DEFAULTS = {
         "vm_enabled": False,
         "vm_ring_seconds": 25,
         "vm_max_seconds": 120,
+        # Server-side answered call recording (MixMonitor). On by default in this fork;
+        # per-line overrides live in sip.call_recording_enabled.
+        "call_recording_enabled": True,
         # Country-aware outer ePDG routing. Disabled preserves the legacy host routing until the
         # host-side orchestrator is installed/configured. When enabled, a line fails closed if
         # its SIM country has no healthy exit (unless that country explicitly selects direct).
@@ -1308,6 +1311,10 @@ def _render_instance_json(inst: dict, settings: dict) -> dict:
                 sip.get("vm_ring_seconds") or settings.get("vm_ring_seconds", 25)))),
             "vm_max_seconds": max(30, min(300, int(
                 sip.get("vm_max_seconds") or settings.get("vm_max_seconds", 120)))),
+            "call_recording_enabled": bool(
+                settings.get("call_recording_enabled", True)
+                if sip.get("call_recording_enabled") is None
+                else sip.get("call_recording_enabled")),
             # Honest product identity unless the line explicitly overrides it: carriers that
             # gate IMS registration on a User-Agent whitelist reject the default with 403, and
             # the operator running that SIM is the one who can tell. Blank = default.

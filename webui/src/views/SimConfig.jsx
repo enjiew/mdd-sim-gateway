@@ -37,10 +37,15 @@ export default function SimConfig({ instances, selected, refresh, cards, setSele
   // Only to label the "use the system default" option with what that default currently is,
   // so the choice does not require a trip to the settings page to interpret.
   const [systemDefaultVm, setSystemDefaultVm] = useState(null)
+  const [systemDefaultRec, setSystemDefaultRec] = useState(null)
   useEffect(() => {
     let cancelled = false
-    api.settings().then((s) => { if (!cancelled) setSystemDefaultVm(!!s.vm_enabled) })
-      .catch(() => {})
+    api.settings().then((s) => {
+      if (!cancelled) {
+        setSystemDefaultVm(!!s.vm_enabled)
+        setSystemDefaultRec(s.call_recording_enabled !== false)
+      }
+    }).catch(() => {})
     return () => { cancelled = true }
   }, [])
 
@@ -401,6 +406,20 @@ export default function SimConfig({ instances, selected, refresh, cards, setSele
             : e.target.value === 'on' })}>
           <option value="default">{t('Use the system default ({state})',
             { state: systemDefaultVm === null ? `${t('Loading')}…` : systemDefaultVm ? t('on') : t('off') })}</option>
+          <option value="on">{t('On for this line')}</option>
+          <option value="off">{t('Off for this line')}</option>
+        </select>
+
+        <h4 style={{ marginBottom: 6, marginTop: 18 }}>{t('Automatic call recording')}</h4>
+        <p style={{ fontSize: 11, color: 'var(--text-mute)', margin: '0 0 6px', lineHeight: 1.5 }}>
+          {t('Automatically record answered calls on the server (WAV) for playback and download in the call log.')}
+        </p>
+        <select value={form.sip.call_recording_enabled === undefined || form.sip.call_recording_enabled === null
+          ? 'default' : (form.sip.call_recording_enabled ? 'on' : 'off')}
+          onChange={(e) => updSip({ call_recording_enabled: e.target.value === 'default' ? undefined
+            : e.target.value === 'on' })}>
+          <option value="default">{t('Use the system default ({state})',
+            { state: systemDefaultRec === null ? `${t('Loading')}…` : systemDefaultRec ? t('on') : t('off') })}</option>
           <option value="on">{t('On for this line')}</option>
           <option value="off">{t('Off for this line')}</option>
         </select>

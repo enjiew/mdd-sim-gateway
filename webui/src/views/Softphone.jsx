@@ -37,6 +37,35 @@ function VoicemailRow({ instanceId, voicemail, open, onOpen, onHeard, onDelete, 
   )
 }
 
+function fmtSize(bytes) {
+  const b = Number(bytes || 0)
+  if (b < 1024) return `${b} B`
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(0)} KB`
+  return `${(b / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function RecordingRow({ instanceId, recording, open, onOpen, onDelete, t }) {
+  const mins = Math.floor((recording.duration_seconds || 0) / 60)
+  const secs = String((recording.duration_seconds || 0) % 60).padStart(2, '0')
+  return (
+    <div onClick={(e) => e.stopPropagation()} style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 7, padding: '6px 10px',
+      border: '1px solid var(--border)', borderRadius: 9, background: 'var(--hover)', maxWidth: 420, flexWrap: 'wrap' }}>
+      {open ? (
+        <audio controls autoPlay style={{ flex: 1, minWidth: 180, height: 32 }}
+          src={api.callRecordingAudioUrl(instanceId, recording.id)} />
+      ) : (
+        <button className="btn btn-ghost" style={{ padding: '3px 10px', fontSize: 12 }}
+          onClick={onOpen}>🎙 {t('Play recording')}</button>
+      )}
+      <span style={{ flex: 'none', color: 'var(--text-mute)', fontSize: 11 }}>{mins}:{secs} · {fmtSize(recording.size_bytes)}</span>
+      <a className="btn btn-ghost" style={{ padding: '3px 8px', fontSize: 12, textDecoration: 'none' }}
+        href={api.callRecordingAudioUrl(instanceId, recording.id, true)} download title={t('Download recording')}>⬇</a>
+      <button className="row-del" style={{ opacity: .6 }} title={t('Delete this recording')}
+        onClick={onDelete}>🗑</button>
+    </div>
+  )
+}
+
 const CALL_STATUS_LABEL = {
   answered: 'Answered', missed: 'Missed', rejected: 'Declined', busy: 'Busy',
   'no answer': 'No answer', cancelled: 'Cancelled', failed: 'Failed',
@@ -178,6 +207,7 @@ export default function Softphone({ selected, subscribe, instances, cards, devic
   const [voicemails, setVoicemails] = useState({})
   const [historyLoading, setHistoryLoading] = useState(false)
   const [vmOpen, setVmOpen] = useState(null)
+  const [recOpen, setRecOpen] = useState(null)
   const phone = useRef(null)
   // JsSIP can emit `unregistered` while a freshly-created UA is still opening its websocket.
   // That is an initial condition, not evidence that a working registration was lost.
@@ -222,6 +252,15 @@ export default function Softphone({ selected, subscribe, instances, cards, devic
       loadVoicemails(); loadCalls()
     } catch (error) { showToast?.(error.message) }
   }
+  const deleteRecording = async (rid, e) => {
+    e?.stopPropagation()
+    if (!confirm(t('Delete this call recording?'))) return
+    try {
+      await api.deleteCallRecordings(id, { ids: [rid] })
+      if (recOpen === rid) setRecOpen(null)
+      loadCalls()
+    } catch (error) { showToast?.(error.message) }
+  }
   const loadVoicemails = useCallback(() => {
     if (!id) return
     api.voicemails(id)
@@ -241,6 +280,7 @@ export default function Softphone({ selected, subscribe, instances, cards, devic
   // Graft it onto the call still on screen so the user sees the reply where they asked.
   useEffect(() => subscribe && subscribe((m) => {
     if (m.type === 'voicemail' && m.instance === id) { loadVoicemails(); loadCalls(); return }
+    if (m.type === 'call_recording' && m.instance === id) { loadCalls(); return }
     if (m.type !== 'call' || m.instance !== id) return
     // The manager decides an outcome from the Q.850 cause, which is strictly better evidence
     // than the SIP cause JsSIP hands us — and the history list already shows ITS verdict.
@@ -937,6 +977,12 @@ export default function Softphone({ selected, subscribe, instances, cards, devic
                       onOpen={(e) => { e.stopPropagation(); setVmOpen(c.voicemail_id) }}
                       onHeard={() => markHeard(c.voicemail_id)}
                       onDelete={(e) => deleteVoicemail(c.voicemail_id, e)} />
+                  )}
+                  {c.recording && (
+                    <RecordingRow instanceId={id} recording={c.recording} t={t}
+                      open={recOpen === c.recording.id}
+                      onOpen={(e) => { e.stopPropagation(); setRecOpen(c.recording.id) }}
+                      onDelete={(e) => deleteRecording(c.recording.id, e)} />
                   )}
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>

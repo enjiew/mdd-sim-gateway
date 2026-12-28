@@ -432,6 +432,19 @@ def init():
                     listened INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_voicemails_inst ON voicemails(instance, ts);
+                CREATE TABLE IF NOT EXISTS call_recordings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    instance TEXT NOT NULL,
+                    call_id INTEGER,
+                    direction TEXT NOT NULL DEFAULT 'in',
+                    peer TEXT NOT NULL DEFAULT '',
+                    ts INTEGER NOT NULL,
+                    duration_seconds INTEGER NOT NULL DEFAULT 0,
+                    path TEXT NOT NULL,          -- relative to instances/<id>/logs/
+                    size_bytes INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_call_recordings_inst ON call_recordings(instance, ts);
+                CREATE INDEX IF NOT EXISTS idx_call_recordings_call ON call_recordings(call_id);
                 -- An address book belongs to whoever keeps it, not to the gateway, so every
                 -- row says whose it is and every query names an owner. See ADMIN_OWNER.
                 CREATE TABLE IF NOT EXISTS contacts (
@@ -1637,6 +1650,104 @@ def link_voicemail_to_call(instance: str, peer: str, voicemail_id: int,
     return dict(updated) if updated else None
 
 
+CALL_RECORDING_KEEP_PER_LINE = 300
+CALL_RECORDING_KEEP_BYTES = 1024 * 1024 * 1024
+
+
+def add_call_recording(instance: str, direction: str, peer: str, path: str,
+                       duration_seconds: int, size_bytes: int,
+                       call_id: int | None = None,
+                       ts: int | None = None) -> tuple[dict, list[str]]:
+    stamp = int(ts if ts is not None else time.time())
+    with _lock, _conn() as c:
+        cur = c.execute(
+            "INSERT INTO call_recordings(instance,call_id,direction,peer,ts,"
+            "duration_seconds,path,size_bytes) VALUES(?,?,?,?,?,?,?,?)",
+            (str(instance), call_id, str(direction or "in"), str(peer or ""), stamp,
+             int(duration_seconds), str(path), int(size_bytes)))
+        rid = int(cur.lastrowid)
+        rows = [dict(r) for r in c.execute(
+            "SELECT id,path,size_bytes FROM call_recordings WHERE instance=? "
+            "ORDER BY ts DESC,id DESC", (str(instance),))]
+        evicted, running = [], 0
+        for index, row in enumerate(rows):
+            running += int(row["size_bytes"] or 0)
+            if index >= CALL_RECORDING_KEEP_PER_LINE or running > CALL_RECORDING_KEEP_BYTES:
+                evicted.append(row)
+        if evicted:
+            c.execute(
+                f"DELETE FROM call_recordings WHERE id IN ({_placeholders(len(evicted))})",
+                [row["id"] for row in evicted])
+        record = dict(c.execute("SELECT * FROM call_recordings WHERE id=?", (rid,)).fetchone())
+    return record, [str(row["path"]) for row in evicted]
+
+
+def link_recording_to_call(instance: str, direction: str, peer: str, recording_id: int,
+                           within_s: int = 7200) -> dict | None:
+    cutoff = int(time.time()) - int(within_s)
+    clean_peer = "".join(ch for ch in str(peer or "") if ch.isdigit() or ch == "+")
+    with _lock, _conn() as c:
+        row = None
+        if peer and peer != "unknown":
+            row = c.execute(
+                "SELECT id FROM calls WHERE instance=? AND direction=? AND peer=? "
+                "AND start_ts>=? ORDER BY start_ts DESC, id DESC LIMIT 1",
+                (str(instance), str(direction), str(peer), cutoff)).fetchone()
+        if not row and clean_peer:
+            candidates = c.execute(
+                "SELECT id, peer FROM calls WHERE instance=? AND direction=? "
+                "AND start_ts>=? ORDER BY start_ts DESC, id DESC LIMIT 20",
+                (str(instance), str(direction), cutoff)).fetchall()
+            for cand in candidates:
+                cp = "".join(ch for ch in str(cand["peer"] or "") if ch.isdigit() or ch == "+")
+                if cp == clean_peer:
+                    row = cand
+                    break
+        if not row:
+            row = c.execute(
+                "SELECT id FROM calls WHERE instance=? AND direction=? "
+                "AND start_ts>=? ORDER BY start_ts DESC, id DESC LIMIT 1",
+                (str(instance), str(direction), int(time.time()) - 300)).fetchone()
+        if not row:
+            return None
+        c.execute("UPDATE call_recordings SET call_id=? WHERE id=?",
+                  (int(row["id"]), int(recording_id)))
+        updated = c.execute("SELECT * FROM calls WHERE id=?", (row["id"],)).fetchone()
+    return dict(updated) if updated else None
+
+
+def list_call_recordings(instance: str, limit: int = 200) -> list[dict]:
+    with _lock, _conn() as c:
+        rows = c.execute(
+            "SELECT * FROM call_recordings WHERE instance=? ORDER BY ts DESC, id DESC LIMIT ?",
+            (str(instance), int(limit))).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_call_recording(instance: str, rid: int) -> dict | None:
+    with _lock, _conn() as c:
+        row = c.execute("SELECT * FROM call_recordings WHERE instance=? AND id=?",
+                        (str(instance), int(rid))).fetchone()
+    return dict(row) if row else None
+
+
+def delete_call_recordings(instance: str, ids: list[int] | None = None) -> list[str]:
+    with _lock, _conn() as c:
+        if ids:
+            rows = c.execute(
+                f"SELECT path FROM call_recordings WHERE instance=? AND id IN "
+                f"({_placeholders(len(ids))})", [str(instance), *[int(i) for i in ids]]
+            ).fetchall()
+            c.execute(
+                f"DELETE FROM call_recordings WHERE instance=? AND id IN "
+                f"({_placeholders(len(ids))})", [str(instance), *[int(i) for i in ids]])
+        else:
+            rows = c.execute("SELECT path FROM call_recordings WHERE instance=?",
+                             (str(instance),)).fetchall()
+            c.execute("DELETE FROM call_recordings WHERE instance=?", (str(instance),))
+    return [str(r["path"]) for r in rows]
+
+
 def start_allowance_query(instance: str, recipient: str, body: str, carrier_key: str,
                           transport: str, started_ts: int | None = None) -> dict:
     stamp = int(started_ts or time.time())
@@ -2511,7 +2622,30 @@ def list_calls(instance: str, limit: int = 100) -> list:
             "SELECT * FROM calls WHERE instance=? ORDER BY start_ts DESC LIMIT ?",
             (str(instance), limit),
         ).fetchall()
-    return [dict(r) for r in rows]
+        calls = [dict(r) for r in rows]
+        if calls:
+            call_ids = [int(r["id"]) for r in calls]
+            rec_rows = c.execute(
+                f"SELECT id, call_id, duration_seconds, size_bytes, ts FROM call_recordings "
+                f"WHERE instance=? AND call_id IN ({_placeholders(len(call_ids))}) "
+                f"ORDER BY ts DESC, id DESC",
+                [str(instance), *call_ids],
+            ).fetchall()
+            by_call: dict[int, dict] = {}
+            for rr in rec_rows:
+                cid = int(rr["call_id"])
+                if cid not in by_call:
+                    by_call[cid] = {
+                        "id": int(rr["id"]),
+                        "duration_seconds": int(rr["duration_seconds"] or 0),
+                        "size_bytes": int(rr["size_bytes"] or 0),
+                        "ts": int(rr["ts"] or 0),
+                    }
+            for item in calls:
+                rec = by_call.get(int(item["id"]))
+                if rec:
+                    item["recording"] = rec
+    return calls
 
 
 def delete_calls(instance: str, ids: list[int]) -> int:

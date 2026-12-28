@@ -235,6 +235,10 @@ export const api = {
   voicemailAudioUrl: (id, vid) => `/api/instances/${id}/voicemails/${vid}/audio`,
   markVoicemailListened: (id, vid) => j('POST', `/api/instances/${id}/voicemails/${vid}/listened`),
   deleteVoicemails: (id, sel) => j('POST', `/api/instances/${id}/voicemails/delete`, sel),
+  callRecordings: (id) => j('GET', `/api/instances/${id}/recordings`),
+  callRecordingAudioUrl: (id, rid, download = false) =>
+    `/api/instances/${id}/recordings/${rid}/audio${download ? '?download=1' : ''}`,
+  deleteCallRecordings: (id, sel) => j('POST', `/api/instances/${id}/recordings/delete`, sel),
   calls: (id) => j('GET', `/api/instances/${id}/calls`),
   // delete call-log entries: { ids:[...] } | { all:true }
   deleteCalls: (id, sel) => j('POST', `/api/instances/${id}/calls/delete`, sel),

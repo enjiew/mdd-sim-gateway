@@ -387,6 +387,8 @@ def build_context(cfg):
         "vm_enabled": bool(sip.get("vm_enabled", False)),
         "vm_ring_seconds": int(sip.get("vm_ring_seconds", 25) or 25),
         "vm_max_seconds": int(sip.get("vm_max_seconds", 120) or 120),
+        # Server-side answered call recording (MixMonitor to /logs/recordings).
+        "call_recording_enabled": bool(sip.get("call_recording_enabled", True)),
         # The container's own RTP bind IP (docker-bridge private, e.g. 172.17.0.2). Used as the
         # LHS of rtp.conf [ice_host_candidates] to rewrite that unreachable host candidate to
         # the host LAN IP (advertise_addr) so a LAN WebRTC browser can reach our RTP.
@@ -447,6 +449,8 @@ def main():
         # Record() will not create its own directory, and a failure there loses the message
         # with nothing but a dialplan warning to show for it.
         os.makedirs("/logs/voicemail", exist_ok=True)
+    if ctx.get("call_recording_enabled"):
+        os.makedirs("/logs/recordings", exist_ok=True)
     sounds_src = os.path.join(TPL_DIR, "sounds")
     if os.path.isdir(sounds_src):
         sounds_dst = "/var/lib/asterisk/mdd-sounds"

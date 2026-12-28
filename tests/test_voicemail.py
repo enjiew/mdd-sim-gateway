@@ -38,7 +38,7 @@ class DialplanTests(unittest.TestCase):
         out = render(vm_enabled=False)
         self.assertIn("Set(BROWSER_PICKUP_DEADLINE=$[${EPOCH}+60])", out)
         self.assertIn("Set(BROWSER_CONTACTS=${PJSIP_DIAL_CONTACTS(webrtc)})", out)
-        self.assertIn("same => n,Dial(PJSIP/webrtc,${BROWSER_PICKUP_REMAINING})", out)
+        self.assertIn("same => n,Dial(${BROWSER_CONTACTS},${BROWSER_PICKUP_REMAINING})", out)
         self.assertIn("same => n(unanswered),NoOp(Browser pickup window expired)", out)
         self.assertNotIn("Record(", out)
         self.assertNotIn("[mdd_voicemail]", out)

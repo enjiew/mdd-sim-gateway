@@ -22,6 +22,12 @@ same => n,Set(FILE(/logs/calls.txt,,,a)=IN call from ${CALLERID(num)} at ${STRFT
 same => n,TrySystem(/usr/local/bin/notify.py call_in "${CALLERID(num)}" &)
 same => n,WaitForPrecondition(10,2000)
 same => n,Ringing()
+{% if call_recording_enabled %}
+same => n,Set(RECPEER=${FILTER(0-9+,${CALLPEER})})
+same => n,ExecIf($["${RECPEER}"=""]?Set(RECPEER=unknown))
+same => n,Set(RECFILE=/logs/recordings/rec-${EPOCH}-in-${RECPEER}-${FILTER(0-9A-Za-z._-,${UNIQUEID})}.wav)
+same => n,TryExec(MixMonitor(${RECFILE},b,/usr/local/bin/notify.py call_recording in "${RECPEER}" "${RECFILE}"))
+{% endif %}
 {% if dialstr %}
 ; A push notification is useful only if the caller is still available after the administrator
 ; opens and signs in to the WebUI.  Dial(PJSIP/webrtc) returns CHANUNAVAIL immediately when no
@@ -47,6 +53,9 @@ same => n,GotoIf($["${DIALSTATUS}"="CHANUNAVAIL" & ${EPOCH}<${BROWSER_PICKUP_DEA
 ; (NOANSWER, CHANUNAVAIL — no browser open, no registered contact) is an unattended call,
 ; which is exactly the case voicemail exists for.
 same => n(unanswered),GotoIf($["${DIALSTATUS}"="BUSY"]?bye)
+{% if call_recording_enabled %}
+same => n,TryExec(StopMixMonitor())
+{% endif %}
 same => n,Goto(mdd_voicemail,vm,1)
 {% else %}
 same => n(unanswered),NoOp(Browser pickup window expired)
@@ -155,6 +164,14 @@ same => n,TrySystem(/usr/local/bin/notify.py call_out "${EXTEN}" &)
 ; a channel created by Dial() gets its own variable space otherwise.
 same => n,Set(_USSDPEER=${EXTEN})
 same => n,Set(DIALTARGET=${STRREPLACE(EXTEN,#,%23)})
+{% if call_recording_enabled %}
+same => n,GotoIf($["${FILTER(*#,${EXTEN})}"!=""]?skip_rec)
+same => n,Set(RECPEER=${FILTER(0-9+,${EXTEN})})
+same => n,ExecIf($["${RECPEER}"=""]?Set(RECPEER=unknown))
+same => n,Set(RECFILE=/logs/recordings/rec-${EPOCH}-out-${RECPEER}-${FILTER(0-9A-Za-z._-,${UNIQUEID})}.wav)
+same => n,TryExec(MixMonitor(${RECFILE},b,/usr/local/bin/notify.py call_recording out "${RECPEER}" "${RECFILE}"))
+same => n(skip_rec),NoOp()
+{% endif %}
 {% if invite_uri_params %}
 ; This line's carrier routes a call only with these request-URI parameters (T-Mobile US: 500
 ; "CC_IMS_TRY_NEXT_MGCF_FAIL" without user=phone), so the URI is spelled out here rather than
