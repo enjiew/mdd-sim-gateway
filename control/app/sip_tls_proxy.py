@@ -33,6 +33,56 @@ _SNIFF_TAIL_BYTES = 4096
 _CONTACT_RE = re.compile(
     r"(?im)^(?:Contact|m)\s*:[^\r\n]*<sips?:([A-Za-z0-9_-]+)@([^>\r\n]+)>"
 )
+_HTTP_PROVISION_REQ_RE = re.compile(
+    r"^GET\s+/linphone-provision/([A-Za-z0-9_-]{20,128})\.xml\s+HTTP/1\.[01]\r?$"
+)
+
+
+def handle_provision_http_request(raw_head: bytes) -> bytes | None:
+    """If ``raw_head`` is an HTTP GET request, build a complete HTTP/1.1 response.
+
+    Returns ``None`` for non-HTTP traffic (normal SIP messages). For HTTP requests,
+    serves a one-time Linphone provisioning XML only when both the random token and
+    ``X-Linphone-Provisioning: 1`` header match; every other HTTP request gets 404.
+    """
+    if not raw_head.startswith((b"GET ", b"HEAD ", b"POST ", b"PUT ", b"DELETE ")):
+        return None
+    text = raw_head.decode("latin-1", errors="ignore")
+    lines = text.split("\r\n")
+    if not lines:
+        return (
+            b"HTTP/1.1 404 Not Found\r\n"
+            b"Content-Length: 0\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+    m = _HTTP_PROVISION_REQ_RE.match(lines[0].strip())
+    has_linphone_hdr = False
+    for line in lines[1:]:
+        if not line:
+            break
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        if k.strip().lower() == "x-linphone-provisioning" and v.strip() == "1":
+            has_linphone_hdr = True
+    if m and has_linphone_hdr:
+        xml_body = linphone_push.consume_provision_token(m.group(1))
+        if xml_body:
+            payload = xml_body.encode("utf-8")
+            log.info("sip-tls proxy served one-time Linphone provisioning XML (%d bytes)", len(payload))
+            return (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/xml; charset=utf-8\r\n"
+                b"Cache-Control: no-store\r\n"
+                + f"Content-Length: {len(payload)}\r\n".encode("ascii")
+                + b"Connection: close\r\n\r\n"
+                + payload
+            )
+    return (
+        b"HTTP/1.1 404 Not Found\r\n"
+        b"Content-Length: 0\r\n"
+        b"Connection: close\r\n\r\n"
+    )
 
 
 def _bind_host() -> str:
@@ -173,6 +223,24 @@ class SipTlsProxyManager:
                              tls_terminated: bool) -> None:
         upstream_w = None
         try:
+            first = b""
+            if tls_terminated:
+                first = await asyncio.wait_for(client_r.read(CHUNK_SIZE), timeout=30.0)
+                if not first:
+                    return
+                if first.startswith((b"GET ", b"HEAD ", b"POST ", b"PUT ", b"DELETE ")):
+                    buf = first
+                    while b"\r\n\r\n" not in buf and len(buf) < 8192:
+                        more = await asyncio.wait_for(client_r.read(4096), timeout=3.0)
+                        if not more:
+                            break
+                        buf += more
+                    resp = handle_provision_http_request(buf)
+                    if resp is not None:
+                        client_w.write(resp)
+                        await client_w.drain()
+                        return
+
             engine_ip = await self._resolve(iid)
             if not engine_ip:
                 return
@@ -182,8 +250,22 @@ class SipTlsProxyManager:
                 timeout=CONNECT_TIMEOUT,
             )
 
-            async def pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter, sniff: bool):
-                tail = ""
+            init_tail = ""
+            if first:
+                if tls_terminated and self._data_dir:
+                    try:
+                        chunk_txt = first.decode("latin-1", errors="ignore")
+                        if "pn-provider=" in chunk_txt or "pn-prid=" in chunk_txt or "pn-tok=" in chunk_txt:
+                            sniff_sip_push_contacts(self._data_dir, iid, chunk_txt)
+                        init_tail = chunk_txt[-_SNIFF_TAIL_BYTES:]
+                    except Exception:
+                        pass
+                upstream_w.write(first)
+                await upstream_w.drain()
+
+            async def pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter,
+                           sniff: bool, seed_tail: str = ""):
+                tail = seed_tail
                 try:
                     while True:
                         data = await asyncio.wait_for(src.read(CHUNK_SIZE), timeout=IDLE_TIMEOUT)
@@ -209,7 +291,7 @@ class SipTlsProxyManager:
                     except Exception:
                         pass
 
-            t1 = asyncio.create_task(pump(client_r, upstream_w, sniff=tls_terminated))
+            t1 = asyncio.create_task(pump(client_r, upstream_w, sniff=tls_terminated, seed_tail=init_tail))
             t2 = asyncio.create_task(pump(upstream_r, client_w, sniff=False))
             done, pending = await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
             for task in pending:

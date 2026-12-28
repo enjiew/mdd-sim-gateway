@@ -14,9 +14,12 @@ import json
 import logging
 import os
 import re
+import secrets
 import socket
+import threading
 import time
 import urllib.parse
+from xml.sax.saxutils import escape as _xml_escape
 from urllib3.util import connection as urllib3_conn
 
 import requests
@@ -226,3 +229,195 @@ def send_push(push_cfg: dict, contact_params: dict, call_id: str) -> dict:
         if attempt < 4:
             time.sleep(0.35 * attempt)
     raise RuntimeError(f"Linphone FlexiAPI push failed ({last_err or last_code})")
+
+
+_PROVISION_LOCK = threading.Lock()
+_PROVISION_DIR = os.environ.get("MDD_PROVISION_DIR", "/tmp/mdd-linphone-provision")
+_PROVISION_MAX_TOKENS = 32
+_PROVISION_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,128}$")
+
+
+def _provision_dir() -> str:
+    d = os.environ.get("MDD_PROVISION_DIR", _PROVISION_DIR)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+
+def render_linphone_provisioning_xml(
+    *,
+    host: str,
+    port: int,
+    username: str,
+    password: str,
+    srtp: str = "optional",
+    turn_server: str = "",
+    turn_username: str = "",
+    turn_password: str = "",
+    nat_ref: str = "mdd_turn_1",
+    display_name: str = "",
+) -> str:
+    """Render a transient Liblinphone lpconfig XML provisioning profile.
+
+    Configures the SIP-TLS account, SRTP media encryption, iOS/Android push flags,
+    and (when relay mode is active) a concrete ``nat_policy_0`` + TURN ``auth_info_1``.
+    This also works around Linphone iOS 6.2.5's AccountSettingsViewModel bug where
+    third-party accounts start with ``natPolicy == nil`` and silently discard NAT edits.
+    """
+    h = _xml_escape(str(host).strip())
+    u = _xml_escape(str(username).strip())
+    p = _xml_escape(str(password))
+    dn = str(display_name or "").strip().replace('"', "")
+    identity = f'"{_xml_escape(dn)}" &lt;sip:{u}@{h}&gt;' if dn else f"sip:{u}@{h}"
+    proxy_uri = f"&lt;sip:{h}:{int(port)};transport=tls&gt;"
+    enc = "none" if srtp == "none" else "srtp"
+    enc_mand = "1" if srtp == "sdes" else "0"
+
+    sections: list[str] = []
+    has_turn = bool(str(turn_server or "").strip())
+    ref = _xml_escape(str(nat_ref or "mdd_turn_1").strip())
+    if has_turn:
+        ts = _xml_escape(str(turn_server).strip())
+        tu = _xml_escape(str(turn_username or "").strip())
+        tp = _xml_escape(str(turn_password or ""))
+        sections.append(
+            '  <section name="nat_policy_0">\n'
+            f'    <entry name="ref" overwrite="true">{ref}</entry>\n'
+            f'    <entry name="stun_server" overwrite="true">{ts}</entry>\n'
+            f'    <entry name="stun_server_username" overwrite="true">{tu}</entry>\n'
+            '    <entry name="protocols" overwrite="true">stun,turn,ice</entry>\n'
+            '    <entry name="turn_enable_udp" overwrite="true">1</entry>\n'
+            '    <entry name="turn_enable_tcp" overwrite="true">1</entry>\n'
+            '  </section>'
+        )
+
+    sections.append(
+        '  <section name="auth_info_0">\n'
+        f'    <entry name="username" overwrite="true">{u}</entry>\n'
+        f'    <entry name="userid" overwrite="true">{u}</entry>\n'
+        f'    <entry name="passwd" overwrite="true">{p}</entry>\n'
+        f'    <entry name="domain" overwrite="true">{h}</entry>\n'
+        '  </section>'
+    )
+    if has_turn and str(turn_username or "").strip():
+        tu = _xml_escape(str(turn_username).strip())
+        tp = _xml_escape(str(turn_password or ""))
+        sections.append(
+            '  <section name="auth_info_1">\n'
+            f'    <entry name="username" overwrite="true">{tu}</entry>\n'
+            f'    <entry name="passwd" overwrite="true">{tp}</entry>\n'
+            '  </section>'
+        )
+
+    nat_line = f'    <entry name="nat_policy_ref" overwrite="true">{ref}</entry>\n' if has_turn else ""
+    sections.append(
+        '  <section name="proxy_0">\n'
+        f'    <entry name="reg_identity" overwrite="true">{identity}</entry>\n'
+        f'    <entry name="reg_proxy" overwrite="true">{proxy_uri}</entry>\n'
+        f'    <entry name="reg_route" overwrite="true">{proxy_uri}</entry>\n'
+        '    <entry name="reg_sendregister" overwrite="true">1</entry>\n'
+        '    <entry name="reg_expires" overwrite="true">3600</entry>\n'
+        '    <entry name="publish" overwrite="true">0</entry>\n'
+        '    <entry name="avpf" overwrite="true">0</entry>\n'
+        '    <entry name="dial_escape_plus" overwrite="true">0</entry>\n'
+        '    <entry name="push_notification_allowed" overwrite="true">1</entry>\n'
+        '    <entry name="remote_push_notification_allowed" overwrite="true">1</entry>\n'
+        '    <entry name="force_register_on_push" overwrite="true">1</entry>\n'
+        '    <entry name="supported" overwrite="true">outbound</entry>\n'
+        f'{nat_line}'
+        '  </section>'
+    )
+    sections.append(
+        '  <section name="sip">\n'
+        '    <entry name="default_proxy" overwrite="true">0</entry>\n'
+        f'    <entry name="media_encryption" overwrite="true">{enc}</entry>\n'
+        f'    <entry name="media_encryption_mandatory" overwrite="true">{enc_mand}</entry>\n'
+        '  </section>'
+    )
+    sections.append(
+        '  <section name="misc">\n'
+        '    <entry name="transient_provisioning" overwrite="true">1</entry>\n'
+        '  </section>'
+    )
+    body = "\n".join(sections)
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<config xmlns="http://www.linphone.org/xsds/lpconfig.xsd"\n'
+        '        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"\n'
+        '        xsi:schemaLocation="http://www.linphone.org/xsds/lpconfig.xsd lpconfig.xsd">\n'
+        f'{body}\n'
+        '</config>\n'
+    )
+
+
+def issue_provision_token(xml_body: str, ttl: int = 300) -> tuple[str, int]:
+    """Store a single-use provisioning XML in tmpfs RAM only and return (token, expires_at)."""
+    now = time.time()
+    ttl_s = max(30, min(int(ttl or 300), 900))
+    exp = now + ttl_s
+    token = secrets.token_urlsafe(32)
+    pdir = _provision_dir()
+    with _PROVISION_LOCK:
+        entries: list[tuple[float, str]] = []
+        for fn in os.listdir(pdir):
+            if not fn.endswith(".json"):
+                continue
+            fp = os.path.join(pdir, fn)
+            try:
+                with open(fp, encoding="utf-8") as fh:
+                    meta = json.load(fh)
+                if float(meta.get("exp") or 0) <= now:
+                    os.unlink(fp)
+                else:
+                    entries.append((float(meta["exp"]), fp))
+            except OSError:
+                pass
+            except ValueError:
+                try:
+                    os.unlink(fp)
+                except OSError:
+                    pass
+        entries.sort(key=lambda it: it[0])
+        while len(entries) >= _PROVISION_MAX_TOKENS:
+            _, old_fp = entries.pop(0)
+            try:
+                os.unlink(old_fp)
+            except OSError:
+                pass
+        dst = os.path.join(pdir, f"{token}.json")
+        tmp = dst + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"exp": exp, "xml": xml_body}, fh)
+        os.replace(tmp, dst)
+    return token, int(exp)
+
+
+def consume_provision_token(token: str) -> str | None:
+    """Atomically claim and delete the provisioning XML if valid and unexpired."""
+    key = str(token or "").strip()
+    if not _PROVISION_TOKEN_RE.match(key):
+        return None
+    pdir = _provision_dir()
+    src = os.path.join(pdir, f"{key}.json")
+    claimed = os.path.join(pdir, f".claimed-{secrets.token_hex(8)}.json")
+    with _PROVISION_LOCK:
+        try:
+            os.replace(src, claimed)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return None
+    try:
+        with open(claimed, encoding="utf-8") as fh:
+            meta = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            os.unlink(claimed)
+        except OSError:
+            pass
+    if float(meta.get("exp") or 0) < time.time():
+        return None
+    xml_body = meta.get("xml")
+    return xml_body if isinstance(xml_body, str) and xml_body else None

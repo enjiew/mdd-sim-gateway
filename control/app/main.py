@@ -8417,6 +8417,64 @@ async def api_linphone_push_test(iid: str, body: dict | None = None):
         raise HTTPException(502, str(exc)) from exc
 
 
+@app.post("/api/instances/{iid}/external-sip/linphone-provision")
+def api_linphone_provision(iid: str, request: Request, body: dict | None = None):
+    """Mint a single-use 5-minute Linphone Remote Provisioning XML URL over SIP-TLS."""
+    inst = cfg.get_instance(str(iid))
+    if not inst:
+        raise HTTPException(404, "no such instance")
+    accounts = cfg.normalize_external_sip((inst.get("sip") or {}).get("external"))
+    username = str((body or {}).get("username") or "").strip()
+    target = next((a for a in accounts if a.get("enable") and (not username or a["username"] == username)), None)
+    if not target:
+        raise HTTPException(400, "no enabled external SIP account found")
+    settings = cfg.get_settings()
+    ports = inst.get("ports") or {}
+    tls_port = int(ports.get("sip_tls") or (5061 + int(inst.get("index", 0)) * 10))
+    req_host = (request.headers.get("host") or "").split(":")[0] or request.url.hostname or ""
+    host = cfg.advertise_address(settings) or req_host
+    if not host:
+        raise HTTPException(400, "advertise host is not configured")
+
+    turn_server = ""
+    turn_user = ""
+    turn_pass = ""
+    mstate = media.load_state()
+    if media.mode(mstate) == media.RELAY and mstate.get("secret"):
+        turn_host = str(mstate.get("public_host") or req_host or host).strip()
+        turn_port = int(mstate.get("public_port") or mstate.get("port") or media.DEFAULT_PORT)
+        creds = media.credentials(f"sip-{iid}", str(mstate["secret"]), ttl=180 * 24 * 3600)
+        turn_server = f"{turn_host}:{turn_port}"
+        turn_user = creds["username"]
+        turn_pass = creds["credential"]
+
+    display_name = str((body or {}).get("display_name") or inst.get("label") or target["username"]).strip()
+    xml_body = linphone_push.render_linphone_provisioning_xml(
+        host=host,
+        port=tls_port,
+        username=target["username"],
+        password=target["password"],
+        srtp=target.get("srtp", "optional"),
+        turn_server=turn_server,
+        turn_username=turn_user,
+        turn_password=turn_pass,
+        nat_ref=f"mdd_turn_{iid}",
+        display_name=display_name,
+    )
+    ttl = 300
+    token, expires_at = linphone_push.issue_provision_token(xml_body, ttl=ttl)
+    path = f"/linphone-provision/{token}.xml"
+    return {
+        "url": f"https://{host}:{tls_port}{path}",
+        "uri": f"linphone-config://{host}:{tls_port}{path}",
+        "username": target["username"],
+        "expires_at": expires_at,
+        "expires_in": ttl,
+        "single_use": True,
+        "turn_included": bool(turn_server),
+    }
+
+
 @app.get("/api/media")
 def api_media():
     """The media mode and the relay's state, for display. The mode is switched by the

@@ -120,6 +120,46 @@ class ExternalSipTests(unittest.TestCase):
             self.assertEqual(reloaded["sim1"]["pn_param"], "ABCD1234.org.linphone.phone.voip")
             self.assertEqual(reloaded["sim1"]["pn_prid"], "deadbeef1234:voip")
 
+    def test_linphone_provisioning_xml_and_single_use_http_handler(self):
+        xml = linphone_push.render_linphone_provisioning_xml(
+            host="sim.example.test",
+            port=5061,
+            username="sim1",
+            password='p&<>"1',
+            srtp="optional",
+            turn_server="sim.example.test:8478",
+            turn_username="1900000000:sip-1",
+            turn_password="t&pass",
+            nat_ref="mdd_turn_1",
+            display_name="UK SIM",
+        )
+        self.assertIn('<section name="nat_policy_0">', xml)
+        self.assertIn('<entry name="ref" overwrite="true">mdd_turn_1</entry>', xml)
+        self.assertIn('<entry name="stun_server" overwrite="true">sim.example.test:8478</entry>', xml)
+        self.assertIn('<entry name="protocols" overwrite="true">stun,turn,ice</entry>', xml)
+        self.assertIn('<entry name="passwd" overwrite="true">p&amp;&lt;&gt;"1</entry>', xml)
+        self.assertIn('<entry name="nat_policy_ref" overwrite="true">mdd_turn_1</entry>', xml)
+        self.assertIn('<entry name="push_notification_allowed" overwrite="true">1</entry>', xml)
+        self.assertIn('<entry name="transient_provisioning" overwrite="true">1</entry>', xml)
+
+        tok, _exp = linphone_push.issue_provision_token(xml, ttl=120)
+        # Normal SIP traffic returns None so the proxy forwards it to Asterisk.
+        self.assertIsNone(sip_tls_proxy.handle_provision_http_request(b"REGISTER sip:sim.example.test SIP/2.0\r\n\r\n"))
+        # Missing X-Linphone-Provisioning header is rejected with 404 (and does not consume token).
+        req_no_hdr = f"GET /linphone-provision/{tok}.xml HTTP/1.1\r\nHost: sim.example.test:5061\r\n\r\n".encode()
+        self.assertTrue(sip_tls_proxy.handle_provision_http_request(req_no_hdr).startswith(b"HTTP/1.1 404"))
+        # Valid request succeeds once, then second fetch returns 404.
+        req_ok = (
+            f"GET /linphone-provision/{tok}.xml HTTP/1.1\r\n"
+            "Host: sim.example.test:5061\r\n"
+            "X-Linphone-Provisioning: 1\r\n\r\n"
+        ).encode()
+        resp1 = sip_tls_proxy.handle_provision_http_request(req_ok)
+        self.assertTrue(resp1.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.assertIn(b"mdd_turn_1", resp1)
+        resp2 = sip_tls_proxy.handle_provision_http_request(req_ok)
+        self.assertTrue(resp2.startswith(b"HTTP/1.1 404"))
+
 
 if __name__ == "__main__":
     unittest.main()
