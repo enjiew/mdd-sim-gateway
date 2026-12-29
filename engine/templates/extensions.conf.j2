@@ -44,10 +44,15 @@ same => n(wait_browser),Set(BROWSER_CONTACTS=${PJSIP_DIAL_CONTACTS({{ local_user
 same => n(wait_browser),Set(BROWSER_CONTACTS=)
 {% for ep in local_users %}
 same => n,Set(EP_C=${PJSIP_DIAL_CONTACTS({{ ep }})})
-same => n,ExecIf($["${EP_C}"!=""]?Set(BROWSER_CONTACTS=${IF($["${BROWSER_CONTACTS}"!=""]?${BROWSER_CONTACTS}&${EP_C}:${EP_C})}))
+same => n,GotoIf($[${LEN(${EP_C})}=0]?ep_done_{{ loop.index }})
+same => n,GotoIf($[${LEN(${BROWSER_CONTACTS})}=0]?ep_first_{{ loop.index }})
+same => n,Set(BROWSER_CONTACTS=${BROWSER_CONTACTS}&${EP_C})
+same => n,Goto(ep_done_{{ loop.index }})
+same => n(ep_first_{{ loop.index }}),Set(BROWSER_CONTACTS=${EP_C})
+same => n(ep_done_{{ loop.index }}),NoOp()
 {% endfor %}
 {% endif %}
-same => n,GotoIf($["${BROWSER_CONTACTS}"!=""]?dial_browser)
+same => n,GotoIf($[${LEN(${BROWSER_CONTACTS})}>0]?dial_browser)
 same => n,GotoIf($[${EPOCH}>=${BROWSER_PICKUP_DEADLINE}]?unanswered)
 same => n,Wait(1)
 same => n,Goto(wait_browser)
@@ -139,7 +144,10 @@ same => n,Set(FILE(/logs/messages.txt,,,a)=IN SMS from ${MESSAGE(from)} at ${STR
 same => n,TrySystem(/usr/local/bin/notify.py sms_in "${MESSAGE(from)}" "${BASE64_ENCODE(${MESSAGE(body)})}" "${MESSAGE_DATA(SMS_CONCAT_REF)}" "${MESSAGE_DATA(SMS_CONCAT_TOTAL)}" "${MESSAGE_DATA(SMS_CONCAT_SEQ)}" "${MESSAGE_DATA(SMS_TP_PID)}" "${MESSAGE_DATA(SMS_TP_DCS)}" "${MESSAGE_DATA(SMS_UDH_HEX)}" "${MESSAGE_DATA(SMS_TPDU_HEX)}" &)
 {% for ext in (external_sip or []) %}
 ; Forward inbound SMS to registered external SIP clients (Linphone/Zoiper support SIP MESSAGE).
-same => n,ExecIf($["${PJSIP_DIAL_CONTACTS({{ ext.username }})}"!=""]?MessageSend(pjsip:{{ ext.username }},${MESSAGE(from)}))
+same => n,Set(EXT_MSG_C=${PJSIP_DIAL_CONTACTS({{ ext.username }})})
+same => n,GotoIf($[${LEN(${EXT_MSG_C})}=0]?msg_skip_{{ loop.index }})
+same => n,MessageSend(pjsip:{{ ext.username }},${MESSAGE(from)})
+same => n(msg_skip_{{ loop.index }}),NoOp()
 {% endfor %}
 ; The manager stores the text and the WebUI shows it from there. It is not also sent to the
 ; browser softphone as a SIP MESSAGE: the softphone has no handler for one and answered every

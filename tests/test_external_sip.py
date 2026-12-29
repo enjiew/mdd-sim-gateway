@@ -63,6 +63,9 @@ class ExternalSipTests(unittest.TestCase):
         self.assertIn("PJSIP_DIAL_CONTACTS(sim1)", ext)
         self.assertIn("Dial(${BROWSER_CONTACTS},${BROWSER_PICKUP_REMAINING})", ext)
         self.assertIn("MessageSend(pjsip:sim1,${MESSAGE(from)})", ext)
+        # Never pass SIP URIs (which contain colons) through Asterisk IF() or ExecIf().
+        self.assertNotIn("BROWSER_CONTACTS=${IF(", ext)
+        self.assertNotIn("?MessageSend(pjsip:", ext)
 
     def test_linphone_push_parses_rfc8599_and_legacy_contacts(self):
         cli = (
