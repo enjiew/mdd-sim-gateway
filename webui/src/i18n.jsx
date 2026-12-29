@@ -172,6 +172,7 @@ const zh = {
   'Automatic balance refresh paused': '已暂停自动更新余额与余量',
   'Carrier rate card': '资费一览',
   'This SIM': '当前卡',
+  'Current plan': '当前套餐',
   'Balance query SMS': '查余额短信',
   Item: '项目',
   'Wi-Fi Calling mode': 'Wi-Fi Calling 状态',

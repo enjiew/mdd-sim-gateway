@@ -80,6 +80,11 @@ function TariffCard({ lineCarrierKey, tariffs = [] }) {
       </div>
     </div>
 
+    {active.my_plan ? <div className="u-tariff-plan-box">
+      <span>{t('Current plan')}</span>
+      <b>{active.my_plan}</b>
+    </div> : null}
+
     <div className="u-tariff-query-line">
       <span>{t('Balance query SMS')}</span>
       <b>{active.query_sms}</b>

@@ -50,6 +50,7 @@ CARRIER_TARIFFS: dict[str, dict] = {
         "short_label": "CTExcel 英国",
         "title": "CTExcel UK（中国电信英国）",
         "network": "英国 EE 网络 · +44（VoWiFi 仅限英国 IP）",
+        "my_plan": "中英通·超值套餐（30天，已开中英共享）｜有效至 2027-01-26 UTC（余 0 个月）｜30 GB 中英共享流量（剩 28.65 GB，含 5 GB 欧洲）+ 500 分英国语音（剩 499 分）+ 英国短信 8888 条（剩 8887 条）+ 15 国国际通话 0 分",
         "query_sms": "发 BAL 至 888 · 免费（£0.00，已实测）",
         "vowifi": {
             "label": "Wi-Fi Calling（英国本地计费 · 须英国 IP）",
@@ -74,6 +75,7 @@ CARRIER_TARIFFS: dict[str, dict] = {
         "short_label": "CMLink 英国",
         "title": "CMLink UK（中国移动英国）",
         "network": "英国 EE 网络 · +44（VoWiFi 仅限英国 IP）",
+        "my_plan": "保号月套餐（主套餐）｜余额 £3.61（自动充值 Apple Pay ••••5295）｜有效至 2027-01-15｜含 20 分英国本地语音（剩 18 分）+ 200 MB 英/中流量（剩 0 KB 已用完）｜未开一卡多号（可选 £3/月）",
         "query_sms": "发 CHECK（或 CXYE）至 10086 · 免费（£0.00）",
         "vowifi": {
             "label": "Wi-Fi Calling（英国本地计费 · 须英国 IP）",
@@ -97,7 +99,8 @@ CARRIER_TARIFFS: dict[str, dict] = {
         "key": "redpocket_gsma",
         "short_label": "Red Pocket 美国",
         "title": "Red Pocket Mobile（美国 GSMA · AT&T · $30/年卡）",
-        "network": "美国 AT&T 网络 · +1（多国非黑名单 IP 均可 VoWiFi）",
+        "network": "美国 AT&T 网络 · +1（实测 27/27 国家地区含国内直连均可 VoWiFi）",
+        "my_plan": "Annual 360天 · Unlimited Talk, Text, 200MB（$30/年，续费 2027-12-28，月重置 01/29）｜本土无限通话/短信 + 200 MB｜Abroad 漫游自带 100 分（剩 97）+ 100 短信（剩 93）+ 100 MB（剩 96 MB），Roaming Credit $0.00",
         "query_sms": "发 BAL 至 3888 · 免费服务短码（$0.00）",
         "vowifi": {
             "label": "Wi-Fi Calling（美国本土计费 · 不扣 GSMA 分钟）",

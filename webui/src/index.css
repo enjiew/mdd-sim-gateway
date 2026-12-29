@@ -588,6 +588,34 @@ label:has(>.u-toggle) { display:flex; align-items:center; gap:10px; min-height:3
   background: var(--primary);
   color: #fff;
 }
+.u-tariff-plan-box {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(37, 99, 235, 0.25);
+  background: rgba(37, 99, 235, 0.06);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.u-tariff-plan-box span {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--primary);
+}
+.u-tariff-plan-box b {
+  font-weight: 500;
+  color: var(--text);
+}
+:root[data-theme="dark"] .u-tariff-plan-box {
+  border-color: rgba(96, 165, 250, 0.30);
+  background: rgba(37, 99, 235, 0.14);
+}
+:root[data-theme="dark"] .u-tariff-plan-box span {
+  color: #60a5fa;
+}
 .u-tariff-query-line {
   display: flex;
   align-items: baseline;
