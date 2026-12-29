@@ -898,6 +898,28 @@ async def _on_card_insert(name, idx):
             if inst:
                 info["matched"] = inst["id"]
     hub.cards[name] = info
+    # If a native reader now holds a different SIM (e.g. eSIM profile switched externally),
+    # stop any stale running engine bound to this same reader so it does not loop on WRONG_CARD
+    # or block LPA chip operations with 409 Conflict.
+    if info.get("iccid") and not _modem_identity_for_reader(name):
+        for other in cfg.list_instances():
+            other_id = str(other.get("id") or "")
+            if not other_id or str(other.get("iccid") or "") == str(info.get("iccid") or ""):
+                continue
+            if _modem_identity_for_reader(other.get("pin_reader") or ""):
+                continue
+            other_uses_reader = (
+                other.get("reader_index") == idx
+                or (info.get("reader_port") and str(other.get("reader_port") or "") == str(info.get("reader_port") or ""))
+            )
+            if other_uses_reader and await asyncio.to_thread(engine.is_running, other_id):
+                log.info("stopping stale line %s on reader %s (%s): card swapped to matched=%s",
+                         other_id, idx, name, info.get("matched"))
+                await asyncio.to_thread(cfg.upsert_instance, {"id": other_id, "enabled": False})
+                hub.reset_health(other_id, "card_swapped")
+                await asyncio.to_thread(engine.stop, other_id)
+                await hub.drop_ami(other_id)
+                egress.publish()
     if _draft_needs_card_read(name):
         asyncio.create_task(_complete_draft_from_card(name))
     log.info("card inserted reader=%s (%s) identity=%s matched=%s", idx, name,
@@ -3892,28 +3914,51 @@ async def _esim_prepare_profile_switch(hardware_id: str) -> dict[str, dict]:
     return previous
 
 
-async def _esim_prepare_reader_profile_switch(name: str) -> dict[str, dict]:
-    """Fail-close the line whose profile a native reader is switching away from.
+async def _esim_prepare_reader_profile_switch(name: str, idx: int | None = None) -> dict[str, dict]:
+    """Stop & fail-close any line bound to a native reader before switching its eSIM profile.
 
-    The modem path disables every affected line before touching the eUICC; without the
-    same step here the old profile's line keeps `enabled` after a successful switch, so
-    the UI shows the old and new SIM as active at the same time and auto-start can try
-    to revive a line whose profile no longer answers. Only the saved intent flag is
-    touched — a running engine is still rejected by the LPA guard, and a failure path
-    restores the flag through `_esim_restore_profile_switch`.
+    Mirrors the modem path: stopping the active engine (and any stale WRONG_CARD engine on
+    the same reader) makes one-click profile switching work cleanly on USB smartcard readers
+    without requiring a manual stop-line step first, while saving exact pre-switch state for
+    rollback via `_esim_restore_profile_switch` if LPA fails.
     """
     entry = hub.cards.get(name) or {}
-    iid = str(entry.get("matched") or "")
-    if not iid:
-        inst = _match_instance_by_iccid(str(entry.get("iccid") or ""))
-        iid = str(inst["id"]) if inst else ""
-    inst = cfg.get_instance(iid) if iid else None
-    if not inst:
-        return {}
-    previous = {iid: {"enabled": bool(inst.get("enabled", True)), "running": False}}
-    if inst.get("enabled", True):
-        await asyncio.to_thread(cfg.upsert_instance, {"id": iid, "enabled": False})
+    reader_idx = entry.get("index") if idx is None else idx
+    reader_port = str(entry.get("reader_port") or "")
+    target_ids: set[str] = set()
+    matched = str(entry.get("matched") or "")
+    if matched:
+        target_ids.add(matched)
+    elif entry.get("iccid"):
+        inst = _match_instance_by_iccid(str(entry["iccid"]))
+        if inst:
+            target_ids.add(str(inst["id"]))
+    running_by_reader = await asyncio.to_thread(_find_running_by_reader, name)
+    if running_by_reader:
+        target_ids.add(str(running_by_reader["id"]))
+    for inst in cfg.list_instances():
+        iid = str(inst.get("id") or "")
+        if not iid or _modem_identity_for_reader(inst.get("pin_reader") or ""):
+            continue
+        if ((reader_idx is not None and inst.get("reader_index") == reader_idx)
+                or (reader_port and str(inst.get("reader_port") or "") == reader_port)):
+            if await asyncio.to_thread(engine.is_running, iid):
+                target_ids.add(iid)
+
+    previous: dict[str, dict] = {}
+    for iid in sorted(target_ids):
+        inst = cfg.get_instance(iid)
+        if not inst:
+            continue
+        running = await asyncio.to_thread(engine.is_running, iid)
+        previous[iid] = {"enabled": bool(inst.get("enabled", True)), "running": running}
+        if inst.get("enabled", True):
+            await asyncio.to_thread(cfg.upsert_instance, {"id": iid, "enabled": False})
         hub.reset_health(iid, "esim_profile_switch")
+        if running:
+            await asyncio.to_thread(engine.stop, iid)
+            await hub.drop_ami(iid)
+    if previous:
         egress.publish()
     return previous
 
@@ -4076,6 +4121,7 @@ async def _esim_run(
     refresh: bool = False,
     keep_busy: bool = False,
     refresh_expect_iccid: str | None = None,
+    refresh_auto_start: bool = True,
 ):
     """Serialize an LPA call: engine gate + per-reader lock + lpa_busy + optional refresh."""
     try:
@@ -4087,6 +4133,7 @@ async def _esim_run(
                 if refresh:
                     await _esim_refresh_card(
                         name, idx, expect_iccid=refresh_expect_iccid,
+                        auto_start=refresh_auto_start,
                         attempts=ESIM_CARD_REFRESH_ATTEMPTS if refresh_expect_iccid else 1)
                 return result
             except lpa.LpaError as e:
@@ -9193,20 +9240,55 @@ async def api_esim_enable(iccid: str, body: dict | None = None):
     async with hub.esim_switch_lock(switch_key):
         # Native readers have no host bridge to recycle and retain the established path.
         if not hardware_id:
-            se = await asyncio.to_thread(
-                _esim_resolve_se, name, idx, body.get("se_id") or body.get("seId"),
-                body.get("aid"), require=True)
-            previous = await _esim_prepare_reader_profile_switch(name)
+            previous = await _esim_prepare_reader_profile_switch(name, idx=idx)
+            lpa_succeeded = False
             try:
+                se = await asyncio.to_thread(
+                    _esim_resolve_se, name, idx, body.get("se_id") or body.get("seId"),
+                    body.get("aid"), require=True)
                 await _esim_run(
                     name, idx, lpa.profile_enable(name, iccid, aid=se.get("aid")),
-                    refresh=True, refresh_expect_iccid=iccid)
+                    refresh=True, refresh_expect_iccid=iccid, refresh_auto_start=False)
+                lpa_succeeded = True
             except Exception:
-                await _esim_restore_profile_switch(previous)
+                if not lpa_succeeded:
+                    await _esim_restore_profile_switch(previous)
                 raise
             await asyncio.to_thread(_esim_cache_update_profile, iccid, state="enabled")
-            return {"ok": True, "iccid": iccid, "se_id": se["id"],
-                    "card": hub.cards.get(name)}
+            # Re-enable and start the newly active profile's line automatically (mirrors modem path).
+            recovery_error = ""
+            started_id = ""
+            try:
+                info = hub.cards.get(name) or {}
+                target = _match_instance_by_iccid(iccid)
+                if not target:
+                    raise HTTPException(409, "the active eSIM profile could not be provisioned as a line")
+                if target.get("provisioning_state") == "draft":
+                    target = await asyncio.to_thread(
+                        _auto_promote_card_draft, target, info, hub.cards_list())
+                if target.get("provisioning_state") == "draft":
+                    missing = ", ".join(target.get("auto_provision_missing") or [])
+                    raise HTTPException(409, f"line still needs configuration: {missing}")
+                target = await asyncio.to_thread(
+                    cfg.upsert_instance, {
+                        "id": str(target["id"]), "enabled": True,
+                        "reader_index": idx,
+                        "reader_port": str(info.get("reader_port") or ""),
+                    })
+                egress.publish()
+                await api_instance_start(str(target["id"]))
+                started_id = str(target["id"])
+            except Exception as exc:  # noqa
+                detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                recovery_error = str(detail) or "line auto-start failed"
+                log.warning("native eSIM profile switched but line start failed reader=%s: %s",
+                            name, recovery_error)
+            resp = {"ok": True, "iccid": iccid, "se_id": se["id"], "card": hub.cards.get(name)}
+            if started_id:
+                resp["recovery"] = {"instance_id": started_id}
+            if recovery_error:
+                resp["recovery_error"] = recovery_error
+            return resp
 
         previous = await _esim_prepare_profile_switch(hardware_id)
         busy_readers = _esim_modem_reader_names(name, hardware_id)

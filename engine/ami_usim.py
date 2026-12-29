@@ -226,19 +226,26 @@ def _xfr(connection, apdu):
     return data, sw1, sw2
 
 
-# 3GPP USIM AID prefix. EF_DIR record 1 is NOT always the USIM (China Telecom cards
-# list CSIM first), so scan the records and pick the USIM by AID.
+# 3GPP USIM & ISIM AID prefixes. EF_DIR record 1 is NOT always the USIM (China Telecom
+# cards list CSIM first), and carriers with separate ISIM credentials (e.g. AT&T one.att.net)
+# may require ADF.ISIM when USIM_PREFER_ISIM=1 is set.
 USIM_AID_PREFIX = "A0000000871002"
+ISIM_AID_PREFIX = "A0000000871004"
+USIM_PREFER_ISIM = os.environ.get("USIM_PREFER_ISIM", "").strip().lower() in ("1", "true", "yes")
 
 
-def _usim_aid_from_dir(connection):
-    """Scan EF_DIR records for the USIM AID; prefer 3GPP USIM, fall back to the first
-    application. EF.DIR must be selectable from the current DF. Returns (len, hex) or None."""
+def _usim_aid_from_dir(connection, prefer_isim=None):
+    """Scan EF_DIR records for the USIM/ISIM AID. When prefer_isim is True, return ISIM
+    if present and fall back to USIM; otherwise return USIM (falling back to first app)."""
+    if prefer_isim is None:
+        prefer_isim = USIM_PREFER_ISIM
     fcp, sw1, sw2 = _xfr(connection, toBytes("00a40004022f0000"))  # SELECT EF.DIR
     if sw1 != 0x90 or len(fcp) < 8:
         return None
     record_length = fcp[7]
     first = None
+    usim = None
+    isim = None
     for rec in range(1, 11):
         data, sw1, sw2 = _xfr(connection, toBytes("00b2") + [rec, 0x04, record_length])
         if sw1 != 0x90 or len(data) < 5 or data[0] != 0x61 or data[2] != 0x4F:
@@ -247,11 +254,15 @@ def _usim_aid_from_dir(connection):
         aid = "".join("%02X" % b for b in data[4:4 + aid_length])
         if len(aid) < aid_length * 2:
             break
-        if aid.startswith(USIM_AID_PREFIX):
-            return aid_length, aid
+        if aid.startswith(ISIM_AID_PREFIX) and isim is None:
+            isim = (aid_length, aid)
+        elif aid.startswith(USIM_AID_PREFIX) and usim is None:
+            usim = (aid_length, aid)
         if first is None:
             first = (aid_length, aid)
-    return first
+    if prefer_isim and isim is not None:
+        return isim
+    return usim or first
 
 
 def make_connection_index(reader_index):
@@ -437,10 +448,10 @@ def make_reselect_adf(connection):
     _xfr(connection, toBytes("00a40404%02X%s" % (aid_length, aid)))
 
 
-def select_adf_usim(connection):
-    """SELECT MF -> EF.DIR -> USIM AID -> ADF.USIM. Returns True on success."""
+def select_adf_usim(connection, prefer_isim=None):
+    """SELECT MF -> EF.DIR -> USIM (or ISIM when prefer_isim=True) AID -> ADF. Returns True on success."""
     connection.transmit(toBytes("00a40004023f0000"))
-    got = _usim_aid_from_dir(connection)
+    got = _usim_aid_from_dir(connection, prefer_isim=prefer_isim)
     if got is None:
         return False
     aid_length, aid = got
@@ -497,7 +508,7 @@ def open_usim(reader_spec):
             except Exception:
                 continue
             with _Tx(conn):
-                if select_adf_usim(conn) and verify_pin(conn):
+                if select_adf_usim(conn, prefer_isim=False) and verify_pin(conn):
                     _xfr(conn, toBytes("00a40004026f0700"))
                     d, s1, s2 = _xfr(conn, toBytes("00b0000009"))
                     if s1 == 0x90 and dec_imsi(bytes(d).hex()) == target:

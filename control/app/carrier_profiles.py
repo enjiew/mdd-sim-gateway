@@ -83,6 +83,21 @@ def epdg_override(mcc: str, mnc: str, path: Path | str | None = None) -> str:
     return str(profile_for(mcc, mnc, path).get("epdg") or "").strip().lower().rstrip(".")
 
 
+def realm_override(mcc: str, mnc: str, path: Path | str | None = None) -> str:
+    """Return the carrier's non-standard IMS home domain (ISIM EF_DOMAIN), or ``''``."""
+    return str(profile_for(mcc, mnc, path).get("realm") or "").strip().lower().rstrip(".")
+
+
+def impi_domain_override(mcc: str, mnc: str, path: Path | str | None = None) -> str:
+    """Return the carrier's ISIM EF_IMPI domain when it differs from EF_DOMAIN, or ``''``."""
+    return str(profile_for(mcc, mnc, path).get("impi_domain") or "").strip().lower().rstrip(".")
+
+
+def prefer_isim(mcc: str, mnc: str, path: Path | str | None = None) -> bool:
+    """Return True when IMS-AKA should prefer ADF.ISIM over ADF.USIM if present on the SIM."""
+    return bool(profile_for(mcc, mnc, path).get("prefer_isim", False))
+
+
 def cp_preferences(path: Path | str | None = None) -> dict[str, str]:
     """Return ``{mcc3-mnc3: cp_mode}`` for carriers with a verified CP preference."""
     out: dict[str, str] = {}

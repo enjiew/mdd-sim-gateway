@@ -37,6 +37,26 @@
       "invite_uri_params": "user=phone",
       "notes": "Issue #114: MGCF answers 500 CC_IMS_TRY_NEXT_MGCF_FAIL on US originating INVITEs without ;user=phone; SMS MESSAGE stays unchanged."
     },
+    "310-280": {
+      "name": "AT&T / Red Pocket GSMA (US)",
+      "realm": "one.att.net",
+      "impi_domain": "private.att.net",
+      "prefer_isim": true,
+      "pani_country": "US",
+      "invite_uri_params_enable": true,
+      "invite_uri_params": "user=phone",
+      "notes": "AT&T Mobility / Red Pocket GSMA (310-280): ISIM EF_DOMAIN=one.att.net, EF_IMPI=<imsi>@private.att.net, EF_IMPU=sip:<imsi>@one.att.net; standard ims.mnc280.mcc310 realm is rejected with 480 'User not existed in HSS'."
+    },
+    "310-410": {
+      "name": "AT&T Mobility (US)",
+      "realm": "one.att.net",
+      "impi_domain": "private.att.net",
+      "prefer_isim": true,
+      "pani_country": "US",
+      "invite_uri_params_enable": true,
+      "invite_uri_params": "user=phone",
+      "notes": "AT&T Mobility (310-410): ISIM EF_DOMAIN=one.att.net, EF_IMPI=<imsi>@private.att.net, EF_IMPU=sip:<imsi>@one.att.net."
+    },
     "454-003": {
       "name": "3 Hong Kong (3HK)",
       "epdg": "wlan.three.com.hk",

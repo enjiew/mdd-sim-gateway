@@ -280,11 +280,40 @@ def default_epdg_fqdn(mcc, mnc):
     return overrides.get((mcc3, mnc3)) or f"epdg.epc.mnc{mnc3}.mcc{mcc3}.pub.3gppnetwork.org"
 
 
+def load_carrier_profile(mcc, mnc):
+    """Return one carrier's profile dict from carrier_profiles.json, or {}."""
+    mcc3 = str(mcc).zfill(3)
+    mnc3 = str(mnc).zfill(3)
+    key = f"{mcc3}-{mnc3}"
+    try:
+        with open(CARRIER_PROFILES_PATH, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        profiles = raw.get("profiles") or {}
+        if key in profiles and isinstance(profiles[key], dict):
+            return dict(profiles[key])
+        for k, entry in profiles.items():
+            if not isinstance(k, str) or "-" not in k or not isinstance(entry, dict):
+                continue
+            kmcc, kmnc = k.split("-", 1)
+            if kmcc.zfill(3) == mcc3 and kmnc.zfill(3) == mnc3:
+                return dict(entry)
+    except Exception:
+        pass
+    return {}
+
+
 def build_context(cfg):
     mcc = str(cfg["mcc"])
     mnc = str(cfg["mnc"]).zfill(3)
     imsi = str(cfg["imsi"])
-    realm = cfg.get("realm") or f"ims.mnc{mnc}.mcc{mcc}.3gppnetwork.org"
+    cprof = load_carrier_profile(mcc, mnc)
+    realm = (str(cfg.get("realm") or "").strip()
+             or str(cprof.get("realm") or "").strip()
+             or f"ims.mnc{mnc}.mcc{mcc}.3gppnetwork.org")
+    impi_domain = (str(cfg.get("impi_domain") or "").strip()
+                   or str(cprof.get("impi_domain") or "").strip())
+    impi = str(cfg.get("impi") or "").strip() or (f"{imsi}@{impi_domain}" if impi_domain else f"{imsi}@{realm}")
+    prefer_isim = bool(cprof.get("prefer_isim", False) if cfg.get("prefer_isim") is None else cfg.get("prefer_isim"))
     epdg = cfg.get("epdg") or default_epdg_fqdn(mcc, mnc)
     nai = f"0{imsi}@nai.epc.mnc{mnc}.mcc{mcc}.3gppnetwork.org"
     # P-CSCF: explicit config wins; else a discovered address exported by entrypoint.
@@ -345,6 +374,8 @@ def build_context(cfg):
         "mnc": mnc,
         "imei": cfg.get("imei", ""),
         "realm": realm,
+        "impi": impi,
+        "prefer_isim": prefer_isim,
         "epdg": epdg,
         "nai": nai,
         "msisdn": cfg.get("msisdn", ""),
@@ -497,6 +528,7 @@ def main():
             f.write(f"{key}={env_value(value)}\n")
 
         put("USIM_PIN", cfg.get("pin", ""))
+        put("USIM_PREFER_ISIM", "1" if ctx.get("prefer_isim") else "0")
         put("USIM_READER", cfg.get("reader", "imsi:" + ctx["imsi"]))
         put("PIN_USIM_READER", cfg.get("pin_reader", cfg.get("reader", "imsi:" + ctx["imsi"])))
         put("USIM_ICCID", cfg.get("iccid", ""))

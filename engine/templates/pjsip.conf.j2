@@ -77,7 +77,7 @@ sdp_session={{ sdp_session }}
 [volte_ims]
 type=auth
 auth_type=ims_aka
-username={{ imsi }}@{{ realm }}
+username={{ impi if impi is defined and impi else (imsi ~ '@' ~ realm) }}
 usim_ami=yes
 
 [volte_ims]

@@ -316,10 +316,12 @@ def _host_lan_ipv4() -> str:
 
 
 def ims_realm(mcc: str, mnc: str) -> str:
-    """The carrier's IMS home-network realm, derived purely from the SIM's MCC/MNC per the
-    3GPP naming scheme: ims.mnc<MNC>.mcc<MCC>.3gppnetwork.org, with the MNC zero-padded to 3
-    digits (matches the engine's render.py so control-side SMS/AMI addressing and the engine's
-    registration realm agree, including for 2-digit-MNC carriers)."""
+    """The carrier's IMS home-network realm: carrier-profile ISIM EF_DOMAIN override when
+    verified (e.g. AT&T ``one.att.net``), else the 3GPP naming scheme
+    ``ims.mnc<MNC>.mcc<MCC>.3gppnetwork.org`` with the MNC zero-padded to 3 digits."""
+    override = carrier_profiles.realm_override(mcc, mnc)
+    if override:
+        return override
     return f"ims.mnc{str(mnc).zfill(3)}.mcc{str(mcc)}.3gppnetwork.org"
 
 
@@ -1352,6 +1354,14 @@ def _render_instance_json(inst: dict, settings: dict) -> dict:
         # country-egress run — the one-run IPv4 peer resolved by Control.
         "epdg": (normalize_epdg(inst.get("epdg", ""))
                  or carrier_profiles.epdg_override(inst["mcc"], inst["mnc"])),
+        "realm": (str(inst.get("realm") or "").strip().lower().rstrip(".")
+                  or carrier_profiles.realm_override(inst["mcc"], inst["mnc"])),
+        "impi_domain": (str(inst.get("impi_domain") or "").strip().lower().rstrip(".")
+                        or carrier_profiles.impi_domain_override(inst["mcc"], inst["mnc"])),
+        "prefer_isim": bool(
+            carrier_profiles.prefer_isim(inst["mcc"], inst["mnc"])
+            if inst.get("prefer_isim") is None else inst.get("prefer_isim")
+        ),
         "ami_user": inst.get("ami_user", "vowifi"),
         "ami_secret": ami_secret,
         "manager_url": _engine_manager_url(settings),
