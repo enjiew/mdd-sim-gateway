@@ -36,7 +36,7 @@ class CarrierIsimTests(unittest.TestCase):
             "mcc": "310",
             "mnc": "280",
             "msisdn": "+13025550100",
-            "smsc": "+13123149810",
+            "smsc": "+13025550199",
             "pcscf": "2001:db8::1",
             "ami_secret": "ami-s",
             "sip": {"webrtc": {"enable": True, "username": "webrtc", "password": "wpw"}},

@@ -280,13 +280,16 @@ def default_epdg_fqdn(mcc, mnc):
     return overrides.get((mcc3, mnc3)) or f"epdg.epc.mnc{mnc3}.mcc{mcc3}.pub.3gppnetwork.org"
 
 
-def load_carrier_profile(mcc, mnc):
+def load_carrier_profile(mcc, mnc, path=None):
     """Return one carrier's profile dict from carrier_profiles.json, or {}."""
     mcc3 = str(mcc).zfill(3)
     mnc3 = str(mnc).zfill(3)
     key = f"{mcc3}-{mnc3}"
+    target = path or _carrier_profiles_path()
+    if not target or not os.path.isfile(target):
+        return {}
     try:
-        with open(CARRIER_PROFILES_PATH, encoding="utf-8") as fh:
+        with open(target, encoding="utf-8") as fh:
             raw = json.load(fh)
         profiles = raw.get("profiles") or {}
         if key in profiles and isinstance(profiles[key], dict):
