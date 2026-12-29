@@ -54,13 +54,23 @@ def save_cached_contacts(data_dir: str, iid: str, contacts: dict[str, dict]) -> 
     os.replace(tmp, path)
 
 
-def clean_push_param(param: str) -> str:
+def clean_push_param(param: str, *, for_remote: bool = False) -> str:
     value = str(param or "").strip().strip("\"'")
     if "&" in value:
         # e.g. "ABCD1234.org.linphone.phone.voip&remote" or "<id>:voip&<id>:remote"
         parts = [p.strip() for p in value.split("&") if p.strip()]
-        chosen = next((p for p in parts if p.endswith(":voip") or ".voip" in p), parts[0])
-        value = chosen
+        if for_remote:
+            rem = next((p for p in parts if p.endswith(":remote") or p.endswith(".remote")), "")
+            if rem:
+                value = rem
+            else:
+                base = next((p for p in parts if p.endswith(":voip") or ".voip" in p), parts[0])
+                value = base[:-5] + ".remote" if base.endswith(".voip") else base
+        else:
+            chosen = next((p for p in parts if p.endswith(":voip") or ".voip" in p), parts[0])
+            value = chosen
+    elif for_remote and value.endswith(".voip"):
+        value = value[:-5] + ".remote"
     if ":" in value:
         head, tail = value.rsplit(":", 1)
         if tail in ("voip", "remote"):
@@ -79,6 +89,15 @@ def pick_call_prid(prid: str) -> str:
     return parts[0]
 
 
+def pick_remote_prid(prid: str) -> str:
+    value = str(prid or "").strip().strip("\"'")
+    parts = [p.strip() for p in value.split("&") if p.strip()]
+    for part in parts:
+        if part.endswith(":remote"):
+            return part
+    return ""
+
+
 def parse_contact_push_params(uri: str) -> dict | None:
     """Extract RFC 8599 pn-provider / pn-param / pn-prid (or legacy pn-type/app-id/pn-tok)."""
     raw = urllib.parse.unquote(str(uri or ""))
@@ -93,20 +112,30 @@ def parse_contact_push_params(uri: str) -> dict | None:
     param = params.get("pn-param", "")
     prid = params.get("pn-prid", "")
     if provider and param and prid:
-        return {
+        out = {
             "pn_provider": provider,
-            "pn_param": clean_push_param(param),
+            "pn_param": clean_push_param(param, for_remote=False),
             "pn_prid": pick_call_prid(prid),
         }
+        rem_prid = pick_remote_prid(prid)
+        if rem_prid:
+            out["pn_prid_remote"] = rem_prid
+            out["pn_param_remote"] = clean_push_param(param, for_remote=True)
+        return out
     tok = params.get("pn-tok", "")
     ptype = params.get("pn-type", "").lower()
     app_id = params.get("app-id", "")
     if tok and app_id and ptype in ("apple", "apns", "fcm", "firebase"):
-        return {
+        out = {
             "pn_provider": "apns" if ptype in ("apple", "apns") else "fcm",
-            "pn_param": clean_push_param(app_id),
+            "pn_param": clean_push_param(app_id, for_remote=False),
             "pn_prid": pick_call_prid(tok),
         }
+        rem_prid = pick_remote_prid(tok)
+        if rem_prid:
+            out["pn_prid_remote"] = rem_prid
+            out["pn_param_remote"] = clean_push_param(app_id, for_remote=True)
+        return out
     return None
 
 
@@ -142,6 +171,7 @@ def cache_contact_from_uri(data_dir: str, iid: str, username: str, uri: str) -> 
     if (prev.get("pn_provider") != info["pn_provider"]
             or prev.get("pn_param") != info["pn_param"]
             or prev.get("pn_prid") != info["pn_prid"]
+            or prev.get("pn_prid_remote") != info.get("pn_prid_remote")
             or not os.path.exists(_cache_path(data_dir, iid))):
         cached[user] = info
         save_cached_contacts(data_dir, iid, cached)
@@ -181,8 +211,9 @@ def _post_flexiapi(url: str, headers: dict, body: dict, force_ipv4: bool = False
         session.close()
 
 
-def send_push(push_cfg: dict, contact_params: dict, call_id: str) -> dict:
-    """Send one CallKit VoIP wake push through Belledonne FlexiAPI with dual-stack retry."""
+def send_push(push_cfg: dict, contact_params: dict, call_id: str,
+              *, push_type: str = "call") -> dict:
+    """Send one wake push through Belledonne FlexiAPI (IPv4-first with dual-stack retry)."""
     api_key = str(push_cfg.get("api_key") or "").strip()
     from_uri = str(push_cfg.get("from_uri") or "").strip()
     url = str(push_cfg.get("push_url") or DEFAULT_PUSH_URL).strip() or DEFAULT_PUSH_URL
@@ -196,14 +227,25 @@ def send_push(push_cfg: dict, contact_params: dict, call_id: str) -> dict:
             and contact_params.get("pn_prid")):
         raise ValueError("No cached Linphone push token yet; register Linphone once first")
 
-    safe_call_id = re.sub(r"[^A-Za-z0-9~-]+", "-", str(call_id or "")).strip("-")[:64] or f"call-{int(time.time())}"
-    body = {
-        "pn_provider": str(contact_params["pn_provider"]),
-        "pn_param": clean_push_param(contact_params["pn_param"]),
-        "pn_prid": pick_call_prid(contact_params["pn_prid"]),
-        "type": "call",
-        "call_id": safe_call_id,
-    }
+    ptype = str(push_type or "call").strip().lower()
+    if ptype == "message" and contact_params.get("pn_prid_remote"):
+        pn_param = clean_push_param(contact_params.get("pn_param_remote") or contact_params["pn_param"], for_remote=True)
+        pn_prid = str(contact_params["pn_prid_remote"])
+        body: dict[str, str] = {
+            "pn_provider": str(contact_params["pn_provider"]),
+            "pn_param": pn_param,
+            "pn_prid": pn_prid,
+            "type": "message",
+        }
+    else:
+        safe_call_id = re.sub(r"[^A-Za-z0-9~-]+", "-", str(call_id or "")).strip("-")[:64] or f"call-{int(time.time())}"
+        body = {
+            "pn_provider": str(contact_params["pn_provider"]),
+            "pn_param": clean_push_param(contact_params["pn_param"]),
+            "pn_prid": pick_call_prid(contact_params["pn_prid"]),
+            "type": "call",
+            "call_id": safe_call_id,
+        }
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -214,13 +256,15 @@ def send_push(push_cfg: dict, contact_params: dict, call_id: str) -> dict:
 
     last_err = ""
     last_code = 0
+    # Try IPv4 first (FlexiAPI keys are IP-bound and IPv4 is consistently fast/stable).
     for attempt in range(1, 5):
-        force_v4 = (attempt % 2 == 0)
+        force_v4 = (attempt % 2 == 1)
         try:
             resp = _post_flexiapi(url, headers, body, force_ipv4=force_v4)
             last_code = resp.status_code
             if 200 <= resp.status_code < 300:
-                return {"ok": True, "status_code": resp.status_code, "stack": "v4" if force_v4 else "default"}
+                return {"ok": True, "status_code": resp.status_code,
+                        "stack": "v4" if force_v4 else "default", "type": body["type"]}
             last_err = f"HTTP {resp.status_code}"
             if resp.status_code not in (401, 403, 502, 503):
                 break
@@ -229,6 +273,140 @@ def send_push(push_cfg: dict, contact_params: dict, call_id: str) -> dict:
         if attempt < 4:
             time.sleep(0.35 * attempt)
     raise RuntimeError(f"Linphone FlexiAPI push failed ({last_err or last_code})")
+
+
+def keepalive_check(push_cfg: dict) -> int:
+    """Touch /api/accounts/me over IPv4 so Belledonne never expires an unused FlexiAPI key."""
+    api_key = str(push_cfg.get("api_key") or "").strip()
+    from_uri = str(push_cfg.get("from_uri") or "").strip()
+    if not api_key or not from_uri:
+        return 0
+    if not from_uri.lower().startswith(("sip:", "sips:")):
+        from_uri = "sip:" + from_uri
+    orig_family = urllib3_conn.allowed_gai_family
+    session = requests.Session()
+    session.trust_env = False
+    try:
+        urllib3_conn.allowed_gai_family = lambda: socket.AF_INET
+        r = session.get(
+            "https://subscribe.linphone.org/api/accounts/me",
+            headers={"x-api-key": api_key, "From": from_uri, "Accept": "application/json"},
+            timeout=TIMEOUT,
+        )
+        return r.status_code
+    finally:
+        urllib3_conn.allowed_gai_family = orig_family
+        session.close()
+
+
+def refresh_flexiapi_key(username: str, password: str, from_uri: str) -> str:
+    """Log into subscribe.linphone.org over IPv4 and generate a fresh verified FlexiAPI key."""
+    u = str(username or "").strip()
+    p = str(password or "").strip()
+    furi = str(from_uri or "").strip()
+    if not (u and p):
+        raise ValueError("web_username and web_password are required for auto-rekey")
+    if not furi:
+        furi = f"sip:{u}@sip.linphone.org"
+    elif not furi.lower().startswith(("sip:", "sips:")):
+        furi = "sip:" + furi
+    orig_family = urllib3_conn.allowed_gai_family
+    session = requests.Session()
+    session.trust_env = False
+    try:
+        urllib3_conn.allowed_gai_family = lambda: socket.AF_INET
+        r0 = session.get("https://subscribe.linphone.org/login", timeout=15)
+        m0 = re.search(r'name="_token"\s+value="([^"]+)"', r0.text)
+        if not m0:
+            raise RuntimeError("CSRF token not found on Linphone login page")
+        r1 = session.post(
+            "https://subscribe.linphone.org/authenticate",
+            data={"_token": m0.group(1), "username": u, "password": p},
+            timeout=15,
+            allow_redirects=True,
+        )
+        if r1.status_code >= 400 or "/login" in r1.url:
+            raise RuntimeError(f"Linphone web login failed ({r1.status_code})")
+        r2 = session.get("https://subscribe.linphone.org/api_key", timeout=15)
+        m2 = re.search(r'name="_token"\s+value="([^"]+)"', r2.text)
+        if not m2:
+            raise RuntimeError("CSRF token not found on Linphone api_key page")
+        tok2 = m2.group(1)
+        r3 = session.post(
+            "https://subscribe.linphone.org/api_key",
+            data={"_token": tok2},
+            timeout=15,
+            allow_redirects=True,
+        )
+        cleaned = re.sub(r"<script.*?</script>|<style.*?</style>", "", r3.text, flags=re.S)
+        for cand in re.findall(r"\b([A-Za-z0-9]{36,64})\b", cleaned):
+            if cand == tok2 or cand.isalpha() or cand.isdigit():
+                continue
+            chk = session.get(
+                "https://subscribe.linphone.org/api/accounts/me",
+                headers={"x-api-key": cand, "From": furi, "Accept": "application/json"},
+                timeout=10,
+            )
+            if chk.status_code == 200:
+                log.info("linphone-push auto-rekeyed FlexiAPI key for %s", furi)
+                return cand
+        raise RuntimeError("Could not extract verified FlexiAPI key from subscribe.linphone.org")
+    finally:
+        urllib3_conn.allowed_gai_family = orig_family
+        session.close()
+
+
+_SMS_QUEUE_LOCK = threading.Lock()
+_SMS_QUEUE_MAX = 50
+_SMS_QUEUE_TTL = 7 * 24 * 3600
+
+
+def _sms_queue_path(data_dir: str, iid: str) -> str:
+    return os.path.join(data_dir, "instances", str(iid), "linphone-sms-queue.json")
+
+
+def enqueue_pending_sms(data_dir: str, iid: str, username: str, peer: str, body: str) -> None:
+    """Queue an SMS for an external SIP account when the mobile app is asleep/unregistered."""
+    path = _sms_queue_path(data_dir, iid)
+    now = int(time.time())
+    with _SMS_QUEUE_LOCK:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            if not isinstance(doc, dict):
+                doc = {}
+        except (OSError, ValueError):
+            doc = {}
+        items = [it for it in (doc.get(username) or []) if isinstance(it, dict) and now - int(it.get("ts") or 0) <= _SMS_QUEUE_TTL]
+        items.append({"peer": str(peer), "body": str(body), "ts": now})
+        doc[username] = items[-_SMS_QUEUE_MAX:]
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+
+
+def pop_pending_sms(data_dir: str, iid: str, username: str) -> list[dict]:
+    """Atomically pop all unexpired queued SMS for ``username`` on line ``iid``."""
+    path = _sms_queue_path(data_dir, iid)
+    now = int(time.time())
+    with _SMS_QUEUE_LOCK:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            if not isinstance(doc, dict):
+                return []
+        except (OSError, ValueError):
+            return []
+        raw_items = doc.pop(username, None) or []
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    return [it for it in raw_items if isinstance(it, dict) and now - int(it.get("ts") or 0) <= _SMS_QUEUE_TTL]
 
 
 _PROVISION_LOCK = threading.Lock()

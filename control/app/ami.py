@@ -191,6 +191,25 @@ class AmiClient:
         except Exception as e:  # noqa
             return {"ok": False, "error": repr(e)}
 
+    async def send_local_message(self, endpoint: str, from_peer: str, host: str, body: str) -> dict:
+        """Deliver a SIP MESSAGE to a registered local external SIP client (e.g. Linphone)."""
+        if not self.connected:
+            return {"ok": False, "error": "AMI not connected"}
+        peer = re.sub(r"[^A-Za-z0-9+._-]", "", str(from_peer or "").strip()) or "unknown"
+        safe_host = re.sub(r"[^A-Za-z0-9._-]", "", str(host or self.realm or "sim.enjie.ai").strip()) or "sim.enjie.ai"
+        dest = f"pjsip:{endpoint}"
+        frm = f"<sip:{peer}@{safe_host}>"
+        try:
+            res = await self._action(
+                {"Action": "MessageSend", "To": dest, "From": frm, "Body": str(body or "")},
+                timeout=8.0,
+            )
+            msg = res[0] if isinstance(res, list) else res
+            ok = (msg.get("Response") == "Success")
+            return {"ok": ok, "detail": msg.get("Message", "")}
+        except Exception as e:  # noqa
+            return {"ok": False, "error": repr(e)}
+
     async def originate(self, to: str, from_endpoint: str) -> dict:
         """Place a call: ring from_endpoint (a local endpoint / softphone) and bridge to
         the dialed number over the IMS. Uses a Local channel into from-local."""

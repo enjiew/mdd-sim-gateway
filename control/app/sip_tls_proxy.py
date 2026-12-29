@@ -138,10 +138,11 @@ def sniff_sip_push_contacts(data_dir: str | None, iid: str, text: str) -> list[s
 
 
 class SipTlsProxyManager:
-    def __init__(self, resolve_engine_ip, data_dir: str | None = None):
+    def __init__(self, resolve_engine_ip, data_dir: str | None = None, on_register=None):
         """resolve_engine_ip: async (iid: str) -> str | None"""
         self._resolve = resolve_engine_ip
         self._data_dir = data_dir
+        self._on_register = on_register
         # port -> (candidates, asyncio.Server, tls_terminated)
         self._servers: dict[int, tuple[list[str], asyncio.AbstractServer, bool]] = {}
         self._lock = asyncio.Lock()
@@ -252,16 +253,24 @@ class SipTlsProxyManager:
                 return iid, ip, candidates
         return None, None, candidates
 
-    def _sniff_to_lines(self, target_iids: list[str], text: str) -> None:
+    def _sniff_to_lines(self, active_iid: str, target_iids: list[str], text: str) -> None:
         if not self._data_dir or not target_iids:
             return
-        if "pn-provider=" not in text and "pn-prid=" not in text and "pn-tok=" not in text:
-            return
-        for line_id in target_iids:
-            try:
-                sniff_sip_push_contacts(self._data_dir, line_id, text)
-            except Exception:
-                pass
+        if "pn-provider=" in text or "pn-prid=" in text or "pn-tok=" in text:
+            for line_id in target_iids:
+                try:
+                    sniff_sip_push_contacts(self._data_dir, line_id, text)
+                except Exception:
+                    pass
+        if self._on_register and "REGISTER " in text:
+            for match in _CONTACT_RE.finditer(text):
+                user = match.group(1)
+                if user:
+                    try:
+                        asyncio.create_task(self._on_register(active_iid, user))
+                    except Exception:
+                        pass
+                    break
 
     async def _handle_client(self, port: int,
                              client_r: asyncio.StreamReader,
@@ -302,7 +311,7 @@ class SipTlsProxyManager:
                 if tls_terminated and self._data_dir:
                     try:
                         chunk_txt = first.decode("latin-1", errors="ignore")
-                        self._sniff_to_lines(candidates, chunk_txt)
+                        self._sniff_to_lines(active_iid, candidates, chunk_txt)
                         init_tail = chunk_txt[-_SNIFF_TAIL_BYTES:]
                     except Exception:
                         pass
@@ -321,7 +330,7 @@ class SipTlsProxyManager:
                             try:
                                 chunk_txt = data.decode("latin-1", errors="ignore")
                                 combined = (tail + chunk_txt)[-2 * _SNIFF_TAIL_BYTES:]
-                                self._sniff_to_lines(candidates, combined)
+                                self._sniff_to_lines(active_iid, candidates, combined)
                                 tail = combined[-_SNIFF_TAIL_BYTES:]
                             except Exception:
                                 pass

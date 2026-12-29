@@ -61,11 +61,13 @@ class ExternalSipTests(unittest.TestCase):
         ext = env.get_template("extensions.conf.j2").render(**ctx)
         self.assertIn("PJSIP_DIAL_CONTACTS(webrtc)", ext)
         self.assertIn("PJSIP_DIAL_CONTACTS(sim1)", ext)
+        self.assertIn("PJSIP/sim1", ext)
         self.assertIn("Dial(${BROWSER_CONTACTS},${BROWSER_PICKUP_REMAINING})", ext)
-        self.assertIn("MessageSend(pjsip:sim1,${MESSAGE(from)})", ext)
-        # Never pass SIP URIs (which contain colons) through Asterisk IF() or ExecIf().
+        # Never pass raw PJSIP_DIAL_CONTACTS(sim1) into Dial() (pn-prid/pn-param contain '&')
+        # and never pass SIP URIs through Asterisk IF() or ExecIf().
         self.assertNotIn("BROWSER_CONTACTS=${IF(", ext)
         self.assertNotIn("?MessageSend(pjsip:", ext)
+        self.assertIn("EXT_WAKE_DEADLINE", ext)
 
     def test_linphone_push_parses_rfc8599_and_legacy_contacts(self):
         cli = (
@@ -97,7 +99,7 @@ class ExternalSipTests(unittest.TestCase):
             "call-42",
         )
         self.assertTrue(res["ok"])
-        self.assertEqual(res["stack"], "v4")
+        self.assertEqual(res["stack"], "default")
         self.assertEqual(post_fn.call_count, 2)
         sent_headers = post_fn.call_args_list[1].args[1]
         self.assertEqual(sent_headers["From"], "sip:alice@sip.linphone.org")
@@ -107,6 +109,10 @@ class ExternalSipTests(unittest.TestCase):
         self.assertEqual(
             linphone_push.clean_push_param("ABCD1234.org.linphone.phone.voip&remote"),
             "ABCD1234.org.linphone.phone.voip",
+        )
+        self.assertEqual(
+            linphone_push.clean_push_param("ABCD1234.org.linphone.phone.voip&remote", for_remote=True),
+            "ABCD1234.org.linphone.phone.remote",
         )
         raw_sip = (
             "REGISTER sip:sim.example.test SIP/2.0\r\n"
@@ -122,6 +128,14 @@ class ExternalSipTests(unittest.TestCase):
             self.assertEqual(reloaded["sim1"]["pn_provider"], "apns")
             self.assertEqual(reloaded["sim1"]["pn_param"], "ABCD1234.org.linphone.phone.voip")
             self.assertEqual(reloaded["sim1"]["pn_prid"], "deadbeef1234:voip")
+            self.assertEqual(reloaded["sim1"]["pn_prid_remote"], "cafebabe:remote")
+            self.assertEqual(reloaded["sim1"]["pn_param_remote"], "ABCD1234.org.linphone.phone.remote")
+
+            linphone_push.enqueue_pending_sms(tmp, "1", "sim1", "+13025550100", "hello")
+            popped = linphone_push.pop_pending_sms(tmp, "1", "sim1")
+            self.assertEqual(len(popped), 1)
+            self.assertEqual(popped[0]["body"], "hello")
+            self.assertEqual(linphone_push.pop_pending_sms(tmp, "1", "sim1"), [])
 
     def test_linphone_provisioning_xml_and_single_use_http_handler(self):
         xml = linphone_push.render_linphone_provisioning_xml(
@@ -183,7 +197,7 @@ class ExternalSipTests(unittest.TestCase):
                     "pn-prid=deadbeef1234:voip;pn-provider=apns;"
                     'pn-param=ABCD1234.org.linphone.phone.voip&remote;transport=tls>\r\n\r\n'
                 )
-                mgr._sniff_to_lines(cands, raw_sip)
+                mgr._sniff_to_lines("2", cands, raw_sip)
                 self.assertEqual(linphone_push.load_cached_contacts(tmp, "1")["sim1"]["pn_provider"], "apns")
                 self.assertEqual(linphone_push.load_cached_contacts(tmp, "2")["sim1"]["pn_provider"], "apns")
 

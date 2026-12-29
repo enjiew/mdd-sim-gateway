@@ -1050,11 +1050,19 @@ def normalize_external_sip(raw_list, existing: list[dict] | None = None) -> list
         lp_key = str(lp_raw.get("api_key") or "").strip()
         if not lp_key and lp_raw.get("api_key") is None:
             lp_key = str(prev_lp.get("api_key") or "").strip()
+        lp_web_user = str(lp_raw.get("web_username") or "").strip()
+        if not lp_web_user and lp_raw.get("web_username") is None:
+            lp_web_user = str(prev_lp.get("web_username") or "").strip()
+        lp_web_pass = str(lp_raw.get("web_password") or "").strip()
+        if not lp_web_pass and lp_raw.get("web_password") is None:
+            lp_web_pass = str(prev_lp.get("web_password") or "").strip()
         linphone_push = {
             "enabled": bool(lp_raw.get("enabled", False)),
             "api_key": lp_key,
             "from_uri": str(lp_raw.get("from_uri") or "").strip(),
             "push_url": str(lp_raw.get("push_url") or "https://subscribe.linphone.org/api/push_notification").strip(),
+            "web_username": lp_web_user,
+            "web_password": lp_web_pass,
         }
         out.append({
             "enable": bool(item.get("enable", True)),

@@ -38,23 +38,42 @@ same => n,TryExec(MixMonitor(${RECFILE},b,/usr/local/bin/notify.py call_recordin
 ; during the window is dialled with exactly the time remaining, so this does not extend voicemail
 ; or leave an INVITE alive indefinitely.
 same => n,Set(BROWSER_PICKUP_DEADLINE=$[${EPOCH}+{{ inbound_ring_seconds }}])
+{% if external_sip %}
+; Give a sleeping external SIP client (Linphone PushKit) up to 4s to wake and register
+; before locking Dial() onto the browser alone, so WebUI and CallKit ring together.
+same => n,Set(EXT_WAKE_DEADLINE=$[${EPOCH}+4])
+{% endif %}
 {% if local_users | length == 1 %}
 same => n(wait_browser),Set(BROWSER_CONTACTS=${PJSIP_DIAL_CONTACTS({{ local_users[0] }})})
 {% else %}
 same => n(wait_browser),Set(BROWSER_CONTACTS=)
-{% for ep in local_users %}
-same => n,Set(EP_C=${PJSIP_DIAL_CONTACTS({{ ep }})})
-same => n,GotoIf($[${LEN(${EP_C})}=0]?ep_done_{{ loop.index }})
-same => n,GotoIf($[${LEN(${BROWSER_CONTACTS})}=0]?ep_first_{{ loop.index }})
-same => n,Set(BROWSER_CONTACTS=${BROWSER_CONTACTS}&${EP_C})
-same => n,Goto(ep_done_{{ loop.index }})
-same => n(ep_first_{{ loop.index }}),Set(BROWSER_CONTACTS=${EP_C})
-same => n(ep_done_{{ loop.index }}),NoOp()
+same => n,Set(EXT_READY=0)
+{% if webrtc_enable %}
+same => n,Set(EP_C=${PJSIP_DIAL_CONTACTS({{ webrtc_user }})})
+same => n,GotoIf($[${LEN(${EP_C})}=0]?ep_webrtc_done)
+same => n,Set(BROWSER_CONTACTS=${EP_C})
+same => n(ep_webrtc_done),NoOp()
+{% endif %}
+{% for ext in (external_sip or []) %}
+; Check registration via PJSIP_DIAL_CONTACTS(), but dial bare PJSIP/<user> so RFC 8599
+; push params containing '&' (pn-prid=...:voip&...:remote;pn-param=...&remote) are never
+; split by Asterisk Dial()'s '&' target delimiter.
+same => n,Set(EXT_C=${PJSIP_DIAL_CONTACTS({{ ext.username }})})
+same => n,GotoIf($[${LEN(${EXT_C})}=0]?ep_ext_done_{{ loop.index }})
+same => n,Set(EXT_READY=1)
+same => n,GotoIf($[${LEN(${BROWSER_CONTACTS})}=0]?ep_ext_first_{{ loop.index }})
+same => n,Set(BROWSER_CONTACTS=${BROWSER_CONTACTS}&PJSIP/{{ ext.username }})
+same => n,Goto(ep_ext_done_{{ loop.index }})
+same => n(ep_ext_first_{{ loop.index }}),Set(BROWSER_CONTACTS=PJSIP/{{ ext.username }})
+same => n(ep_ext_done_{{ loop.index }}),NoOp()
 {% endfor %}
 {% endif %}
+{% if external_sip %}
+same => n,GotoIf($["${EXT_READY}"!="1" & ${EPOCH}<${EXT_WAKE_DEADLINE}]?wait_retry)
+{% endif %}
 same => n,GotoIf($[${LEN(${BROWSER_CONTACTS})}>0]?dial_browser)
-same => n,GotoIf($[${EPOCH}>=${BROWSER_PICKUP_DEADLINE}]?unanswered)
-same => n,Wait(1)
+same => n(wait_retry),GotoIf($[${EPOCH}>=${BROWSER_PICKUP_DEADLINE}]?unanswered)
+same => n,Wait(0.5)
 same => n,Goto(wait_browser)
 same => n(dial_browser),Set(BROWSER_PICKUP_REMAINING=$[${BROWSER_PICKUP_DEADLINE}-${EPOCH}])
 same => n,GotoIf($[${BROWSER_PICKUP_REMAINING}<=0]?unanswered)
@@ -142,13 +161,8 @@ same => n,Set(FILE(/logs/messages.txt,,,a)=IN SMS from ${MESSAGE(from)} at ${STR
 ; from the network; an empty value keeps its argument position so the manager stays compatible
 ; with an engine image built before the fields existed.
 same => n,TrySystem(/usr/local/bin/notify.py sms_in "${MESSAGE(from)}" "${BASE64_ENCODE(${MESSAGE(body)})}" "${MESSAGE_DATA(SMS_CONCAT_REF)}" "${MESSAGE_DATA(SMS_CONCAT_TOTAL)}" "${MESSAGE_DATA(SMS_CONCAT_SEQ)}" "${MESSAGE_DATA(SMS_TP_PID)}" "${MESSAGE_DATA(SMS_TP_DCS)}" "${MESSAGE_DATA(SMS_UDH_HEX)}" "${MESSAGE_DATA(SMS_TPDU_HEX)}" &)
-{% for ext in (external_sip or []) %}
-; Forward inbound SMS to registered external SIP clients (Linphone/Zoiper support SIP MESSAGE).
-same => n,Set(EXT_MSG_C=${PJSIP_DIAL_CONTACTS({{ ext.username }})})
-same => n,GotoIf($[${LEN(${EXT_MSG_C})}=0]?msg_skip_{{ loop.index }})
-same => n,MessageSend(pjsip:{{ ext.username }},${MESSAGE(from)})
-same => n(msg_skip_{{ loop.index }}),NoOp()
-{% endfor %}
+; External SIP SMS forwarding (and offline queuing/wake) is handled by control after
+; multi-part SMS reassembly, using a valid SIP From URI and AMI MessageSend to pjsip:<user>.
 ; The manager stores the text and the WebUI shows it from there. It is not also sent to the
 ; browser softphone as a SIP MESSAGE: the softphone has no handler for one and answered every
 ; such forward with 405 Method Not Allowed.

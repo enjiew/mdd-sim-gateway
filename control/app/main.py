@@ -2108,6 +2108,8 @@ async def _publish_completed_sms(rec: dict) -> None:
     await asyncio.to_thread(_harvest_allowance_reply, iid, rec["peer"])
     _dispatch_push(notify_push.EV_INCOMING_SMS, iid, rec["peer"],
                    SMS_COMPLETED_MARK + rec["body"])
+    asyncio.create_task(_deliver_sms_to_external_sip(
+        iid, rec["peer"], SMS_COMPLETED_MARK + rec["body"], wake_push=True))
 
 
 async def _publish_incoming_sms(rec: dict) -> None:
@@ -2121,6 +2123,7 @@ async def _publish_incoming_sms(rec: dict) -> None:
         return
     await asyncio.to_thread(_harvest_allowance_reply, iid, rec["peer"])
     _dispatch_push(notify_push.EV_INCOMING_SMS, iid, rec["peer"], rec["body"])
+    asyncio.create_task(_deliver_sms_to_external_sip(iid, rec["peer"], rec["body"], wake_push=True))
 
 
 def _mms_push_text(rec: dict) -> str:
@@ -3360,11 +3363,14 @@ async def lifespan(app: FastAPI):
         rt = await hub.runtime.get(str(line_id))
         return rt.get("ip") if rt and rt.get("running") else None
 
-    hub.sip_tls_proxy = sip_tls_proxy.SipTlsProxyManager(_resolve_engine_ip, data_dir=cfg.DATA_DIR)
+    hub.sip_tls_proxy = sip_tls_proxy.SipTlsProxyManager(
+        _resolve_engine_ip, data_dir=cfg.DATA_DIR, on_register=_on_external_sip_register)
     await hub.sip_tls_proxy.reconcile(cfg.list_instances())
+    linphone_keepalive_task = asyncio.create_task(_linphone_push_keepalive_loop())
     for iid in recovered_modem_lines:
         asyncio.create_task(_auto_start_hotplugged_line(iid))
     yield
+    linphone_keepalive_task.cancel()
     await hub.sip_tls_proxy.close()
     poller.cancel()
     monitor.cancel()
@@ -7502,6 +7508,7 @@ async def _send_sms_vowifi(iid: str, to: str, text: str,
     rec["status"], rec["error"] = "sent", None
     await hub.broadcast({"type": "sms", "instance": str(iid), "message": rec})
     asyncio.create_task(_watch_sms_delivery(iid, rec["id"], since))
+    asyncio.create_task(_deliver_sms_to_external_sip(iid, to, f"[网页已发] {text}", wake_push=False))
     return {"ok": True, "message": rec, "error": None, "transport": "vowifi",
             "pending_delivery": True}
 
@@ -8776,7 +8783,20 @@ async def api_engine_event(payload: dict):
             return {"ok": True, "duplicate": True}
         await _publish_incoming_sms(rec)
     elif event == "sms_out" and len(args) >= 2:
-        pass  # already stored by the send path
+        # Outbound SMS sent directly from a local SIP client (e.g. Linphone) enters
+        # [msg-from-local] without going through the WebUI API; ingest & broadcast so
+        # WebUI stays in sync (store.ingest_message deduplicates against WebUI sends).
+        recipient = str(args[0] or "").strip()
+        try:
+            out_text = base64.b64decode(args[1]).decode("utf-8", errors="replace")
+        except Exception:
+            out_text = str(args[1] or "")
+        if recipient and out_text:
+            rec = await asyncio.to_thread(
+                store.ingest_message, iid, "out", recipient, out_text,
+                transport="vowifi", status="sent")
+            if rec:
+                await hub.broadcast({"type": "sms", "instance": iid, "message": rec})
     elif event == "call_in":
         # Log inbound calls even when the caller withholds/omits their number (peer "") so an
         # anonymous call still gets a record that the 'h' disposition can finalize. The IMS
@@ -9072,8 +9092,78 @@ def _dispatch_push(event: str, iid: str, source: str, text: str | None = None):
         asyncio.to_thread(notify_push.dispatch, settings, event, inst, source, text))
 
 
-async def _dispatch_linphone_push(iid: str, call_id: str) -> None:
-    """Wake backgrounded iOS/Android Linphone clients via Belledonne FlexiAPI on call_in."""
+_LINPHONE_REKEY_LOCK = asyncio.Lock()
+_EXT_SMS_FLUSH_INFLIGHT: set[tuple[str, str]] = set()
+
+
+async def _persist_refreshed_flexiapi_key(from_uri: str, new_key: str) -> None:
+    """Update every instance sharing ``from_uri`` with the freshly minted FlexiAPI key."""
+    target = str(from_uri or "").strip().lower()
+    if not target or not new_key:
+        return
+    if not target.startswith(("sip:", "sips:")):
+        target = "sip:" + target
+    for inst in cfg.list_instances():
+        sip = dict(inst.get("sip") or {})
+        raw_ext = cfg.normalize_external_sip(sip.get("external"))
+        changed = False
+        for acc in raw_ext:
+            lp = acc.get("linphone_push") or {}
+            fu = str(lp.get("from_uri") or "").strip().lower()
+            if fu and not fu.startswith(("sip:", "sips:")):
+                fu = "sip:" + fu
+            if fu == target and lp.get("api_key") != new_key:
+                lp["api_key"] = new_key
+                changed = True
+        if changed:
+            sip["external"] = raw_ext
+            await asyncio.to_thread(cfg.upsert_instance, {"id": str(inst["id"]), "sip": sip})
+
+
+async def _try_auto_rekey_linphone(lp: dict) -> str | None:
+    web_u = str(lp.get("web_username") or "").strip()
+    web_p = str(lp.get("web_password") or "").strip()
+    furi = str(lp.get("from_uri") or "").strip()
+    if not (web_u and web_p):
+        return None
+    async with _LINPHONE_REKEY_LOCK:
+        try:
+            new_key = await asyncio.to_thread(linphone_push.refresh_flexiapi_key, web_u, web_p, furi)
+            await _persist_refreshed_flexiapi_key(furi, new_key)
+            return new_key
+        except Exception as exc:  # noqa
+            log.warning("linphone auto-rekey failed for %s: %s", furi, exc)
+            return None
+
+
+async def _linphone_push_keepalive_loop() -> None:
+    """Keep active Belledonne FlexiAPI keys warm every 2 hours (prevents idle expiry)."""
+    await asyncio.sleep(60)
+    while True:
+        try:
+            seen: set[str] = set()
+            for inst in cfg.list_instances():
+                for acc in cfg.normalize_external_sip((inst.get("sip") or {}).get("external")):
+                    lp = acc.get("linphone_push") or {}
+                    furi = str(lp.get("from_uri") or "").strip().lower()
+                    if not (lp.get("enabled") and lp.get("api_key") and furi) or furi in seen:
+                        continue
+                    seen.add(furi)
+                    code = await asyncio.to_thread(linphone_push.keepalive_check, lp)
+                    if code == 401:
+                        log.info("linphone FlexiAPI keepalive got 401 for %s — auto-rekeying", furi)
+                        await _try_auto_rekey_linphone(lp)
+                    elif code == 200:
+                        log.debug("linphone FlexiAPI keepalive OK for %s", furi)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:  # noqa
+            log.debug("linphone keepalive error: %r", exc)
+        await asyncio.sleep(2 * 3600)
+
+
+async def _dispatch_linphone_push(iid: str, call_id: str, *, push_type: str = "call") -> None:
+    """Wake backgrounded iOS/Android Linphone clients via Belledonne FlexiAPI."""
     inst = cfg.get_instance(str(iid))
     if not inst:
         return
@@ -9082,17 +9172,93 @@ async def _dispatch_linphone_push(iid: str, call_id: str) -> None:
     for acc in accounts:
         if not acc.get("enable"):
             continue
-        lp = acc.get("linphone_push") or {}
+        lp = dict(acc.get("linphone_push") or {})
         if not (lp.get("enabled") and lp.get("api_key") and lp.get("from_uri")):
             continue
         contact = cached.get(acc["username"])
         if not contact:
             continue
         try:
-            res = await asyncio.to_thread(linphone_push.send_push, lp, contact, call_id)
-            log.info("linphone push line=%s user=%s -> HTTP %s", iid, acc["username"], res.get("status_code"))
+            res = await asyncio.to_thread(
+                linphone_push.send_push, lp, contact, call_id, push_type=push_type)
+            log.info("linphone push line=%s user=%s type=%s -> HTTP %s",
+                     iid, acc["username"], res.get("type"), res.get("status_code"))
         except Exception as exc:  # noqa
+            if "HTTP 401" in str(exc):
+                new_key = await _try_auto_rekey_linphone(lp)
+                if new_key:
+                    lp["api_key"] = new_key
+                    try:
+                        res = await asyncio.to_thread(
+                            linphone_push.send_push, lp, contact, call_id, push_type=push_type)
+                        log.info("linphone push (after auto-rekey) line=%s user=%s type=%s -> HTTP %s",
+                                 iid, acc["username"], res.get("type"), res.get("status_code"))
+                        continue
+                    except Exception as exc2:  # noqa
+                        exc = exc2
             log.warning("linphone push line=%s user=%s failed: %s", iid, acc["username"], exc)
+
+
+async def _endpoint_registered_on_ami(ami: AmiClient, username: str) -> bool:
+    txt = await ami.pjsip_contacts_text()
+    return bool(re.search(rf"Contact:\s*{re.escape(username)}/", txt or ""))
+
+
+async def _deliver_sms_to_external_sip(iid: str, peer: str, body: str, *, wake_push: bool = True) -> None:
+    """Deliver an SMS to all enabled external SIP clients, queuing + waking when asleep."""
+    inst = cfg.get_instance(str(iid))
+    if not inst:
+        return
+    accounts = [a for a in cfg.normalize_external_sip((inst.get("sip") or {}).get("external"))
+                if a.get("enable") and a.get("username")]
+    if not accounts:
+        return
+    settings = cfg.get_settings()
+    host = cfg.advertise_address(settings) or "sim.enjie.ai"
+    ami = await hub.ami_for(str(iid))
+    need_wake = False
+    for acc in accounts:
+        user = acc["username"]
+        delivered = False
+        if ami and ami.connected and await _endpoint_registered_on_ami(ami, user):
+            res = await ami.send_local_message(user, peer, host, body)
+            delivered = bool(res.get("ok"))
+            if delivered:
+                log.info("forwarded SMS to external SIP line=%s user=%s peer=%s", iid, user, peer)
+        if not delivered:
+            await asyncio.to_thread(linphone_push.enqueue_pending_sms, cfg.DATA_DIR, str(iid), user, peer, body)
+            need_wake = True
+    if need_wake and wake_push:
+        asyncio.create_task(_dispatch_linphone_push(str(iid), f"sms-{int(time.time())}", push_type="message"))
+
+
+async def _on_external_sip_register(iid: str, username: str) -> None:
+    """Flush queued SMS shortly after an external SIP client registers on :5061."""
+    key = (str(iid), str(username))
+    if key in _EXT_SMS_FLUSH_INFLIGHT:
+        return
+    _EXT_SMS_FLUSH_INFLIGHT.add(key)
+    try:
+        await asyncio.sleep(1.5)
+        queued = await asyncio.to_thread(linphone_push.pop_pending_sms, cfg.DATA_DIR, str(iid), str(username))
+        if not queued:
+            return
+        ami = await hub.ami_for(str(iid))
+        if not ami or not ami.connected:
+            for it in queued:
+                await asyncio.to_thread(linphone_push.enqueue_pending_sms, cfg.DATA_DIR, str(iid), str(username), it["peer"], it["body"])
+            return
+        host = cfg.advertise_address(cfg.get_settings()) or "sim.enjie.ai"
+        for idx_i, it in enumerate(queued):
+            res = await ami.send_local_message(str(username), it["peer"], host, it["body"])
+            if not res.get("ok"):
+                for rem in queued[idx_i:]:
+                    await asyncio.to_thread(linphone_push.enqueue_pending_sms, cfg.DATA_DIR, str(iid), str(username), rem["peer"], rem["body"])
+                return
+            await asyncio.sleep(0.15)
+        log.info("flushed %d queued SMS to external SIP line=%s user=%s", len(queued), iid, username)
+    finally:
+        _EXT_SMS_FLUSH_INFLIGHT.discard(key)
 
 
 
