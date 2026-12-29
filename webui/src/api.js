@@ -181,6 +181,8 @@ export const api = {
   allowanceQueryRule: (id) => j('GET', `/api/instances/${id}/allowance/query-rule`),
   saveAllowanceQueryRule: (id, body) => j('PUT', `/api/instances/${id}/allowance/query-rule`, body),
   resetAllowanceQueryRule: (id) => j('DELETE', `/api/instances/${id}/allowance/query-rule`),
+  saveAllowanceAuto: (id, body) => j('PUT', `/api/instances/${id}/allowance/auto`, body),
+  allowanceTariffs: () => j('GET', '/api/allowance/tariffs'),
   queryAllowance: (id, transport = 'auto') => j(
     'POST', `/api/instances/${id}/allowance/query`, { transport }),
   // Number keeping. Config is stored server-side rather than in the line config, so saving it

@@ -57,17 +57,20 @@ class ExternalSipTests(unittest.TestCase):
         self.assertIn("media_encryption=sdes", pjsip)
         self.assertIn("media_encryption_optimistic=yes", pjsip)
         self.assertIn("ice_support=yes", pjsip)
+        self.assertIn("remove_unavailable=yes", pjsip)
 
         ext = env.get_template("extensions.conf.j2").render(**ctx)
+        self.assertIn("Dial(Local/webrtc@mdd-ring-webrtc&Local/sim1@mdd-ring-ext,60)", ext)
+        self.assertIn("[mdd-ring-webrtc]", ext)
+        self.assertIn("[mdd-ring-ext]", ext)
         self.assertIn("PJSIP_DIAL_CONTACTS(webrtc)", ext)
         self.assertIn("PJSIP_DIAL_CONTACTS(sim1)", ext)
-        self.assertIn("PJSIP/sim1", ext)
-        self.assertIn("Dial(${BROWSER_CONTACTS},${BROWSER_PICKUP_REMAINING})", ext)
-        # Never pass raw PJSIP_DIAL_CONTACTS(sim1) into Dial() (pn-prid/pn-param contain '&')
-        # and never pass SIP URIs through Asterisk IF() or ExecIf().
+        self.assertIn("Dial(PJSIP/sim1,${REM})", ext)
+        # Never pass raw PJSIP_DIAL_CONTACTS(sim1) into Dial() (pn-prid/pn-param contain '&'),
+        # never pass SIP URIs through Asterisk IF() or ExecIf(), and never introduce a 4s wake delay.
         self.assertNotIn("BROWSER_CONTACTS=${IF(", ext)
         self.assertNotIn("?MessageSend(pjsip:", ext)
-        self.assertIn("EXT_WAKE_DEADLINE", ext)
+        self.assertNotIn("EXT_WAKE_DEADLINE", ext)
 
     def test_linphone_push_parses_rfc8599_and_legacy_contacts(self):
         cli = (

@@ -5,14 +5,22 @@ import AllowancePanel from './AllowancePanel.jsx'
 
 // A number is kept alive by CHARGEABLE use, not by being registered: carriers reclaim numbers
 // that never bill. So this page answers three questions per line — is it still on a network,
-// is it still funded, and is anything keeping it used — and nothing else. Connection quality
-// lives on the device page and is deliberately not repeated here.
+// is it still funded, and is anything keeping it used — alongside each SIM's Wi-Fi Calling
+// and China roaming rate card so charges are clear before dialing or texting.
 
 const DAY = 86400
 const KEEPALIVE_MAX_INTERVAL_DAYS = 365
 
 const fmtDate = (ts) => (ts ? new Date(ts * 1000).toLocaleDateString() : '—')
 const fmtDateTime = (ts) => (ts ? new Date(ts * 1000).toLocaleString() : '—')
+
+const TARIFF_ROWS = [
+  ['call_out', 'Outbound call'],
+  ['call_in', 'Inbound call'],
+  ['sms_out', 'Outbound SMS'],
+  ['sms_in', 'Inbound SMS'],
+  ['data', 'Mobile data'],
+]
 
 function ago(ts, t) {
   if (!ts) return null
@@ -30,14 +38,89 @@ function Cell({ tone = '', children, sub }) {
   </div>
 }
 
+function TariffCard({ lineCarrierKey, tariffs = [] }) {
+  const { t } = useI18n()
+  const initialKey = (lineCarrierKey && tariffs.some(x => x.key === lineCarrierKey))
+    ? lineCarrierKey : (tariffs[0]?.key || '')
+  const [selectedKey, setSelectedKey] = useState(initialKey)
+
+  useEffect(() => {
+    if (lineCarrierKey && tariffs.some(x => x.key === lineCarrierKey)) {
+      setSelectedKey(lineCarrierKey)
+    } else if (!selectedKey && tariffs[0]?.key) {
+      setSelectedKey(tariffs[0].key)
+    }
+  }, [lineCarrierKey, tariffs])
+
+  const active = tariffs.find(x => x.key === selectedKey) || tariffs[0]
+  if (!active) return null
+
+  return <div className="card u-panel u-tariff-card" onClick={e => e.stopPropagation()}>
+    <div className="u-tariff-head">
+      <div style={{ minWidth: 0 }}>
+        <h4 style={{ margin: 0, fontSize: 14 }}>{t('Carrier rate card')}</h4>
+        <div className="u-tariff-sub">
+          {active.title} · {active.network}
+        </div>
+      </div>
+      <div className="u-tariff-tabs" role="tablist" aria-label={t('Carrier rate card')}>
+        {tariffs.map(item => (
+          <button
+            key={item.key}
+            type="button"
+            role="tab"
+            aria-selected={item.key === active.key}
+            className={`u-tariff-tab ${item.key === active.key ? 'active' : ''}`}
+            onClick={() => setSelectedKey(item.key)}
+          >
+            {item.short_label}
+            {item.key === lineCarrierKey ? ` (${t('This SIM')})` : ''}
+          </button>
+        ))}
+      </div>
+    </div>
+
+    <div className="u-tariff-query-line">
+      <span>{t('Balance query SMS')}</span>
+      <b>{active.query_sms}</b>
+    </div>
+
+    <div className="u-tariff-table-wrap">
+      <table className="u-tariff-table">
+        <thead>
+          <tr>
+            <th className="u-tariff-col-item">{t('Item')}</th>
+            <th>
+              <span className="u-tariff-mode vowifi">{t('Wi-Fi Calling mode')}</span>
+              <span className="u-tariff-mode-sub">{active.vowifi?.label}</span>
+            </th>
+            <th>
+              <span className="u-tariff-mode roaming">{t('Roaming mode (China)')}</span>
+              <span className="u-tariff-mode-sub">{active.roaming_cn?.label}</span>
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {TARIFF_ROWS.map(([field, label]) => (
+            <tr key={field}>
+              <td className="u-tariff-col-item">{t(label)}</td>
+              <td>{active.vowifi?.[field] || '—'}</td>
+              <td>{active.roaming_cn?.[field] || '—'}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+
+    {active.note ? <p className="u-tariff-note">{active.note}</p> : null}
+  </div>
+}
+
 function KeepaliveForm({ line, onSaved, showToast }) {
   const { t } = useI18n()
   const [draft, setDraft] = useState(line.keepalive)
   const [busy, setBusy] = useState(false)
   const dirty = useRef(false)
-  // Summary polling replaces `line.keepalive` with a fresh object every 30 seconds. Keep
-  // server-side status fresh while the form is untouched, but never erase a draft the user is
-  // still editing. Closing the row unmounts the form, so reopening always starts from the server.
   useEffect(() => {
     if (!dirty.current) setDraft(line.keepalive)
   }, [line.keepalive])
@@ -55,7 +138,6 @@ function KeepaliveForm({ line, onSaved, showToast }) {
     } catch (error) { showToast?.(error.message) } finally { setBusy(false) }
   }
   const runNow = async () => {
-    // Spends real money on a real SIM, so it asks first rather than firing on one click.
     if (!window.confirm(sms
       ? t('Send one chargeable SMS on this line right now?')
       : t('Query this line’s balance right now?'))) return
@@ -138,14 +220,10 @@ function KeepaliveForm({ line, onSaved, showToast }) {
   </div>
 }
 
-function AbsentLines({ lines, onChanged, showToast }) {
-  // Kept visible, and kept out of the main table: these SIMs cannot be sent anything, but a
-  // SIM sitting in a drawer is exactly the one a carrier reclaims, so its expiry is the most
-  // useful thing this page can tell you. Deleting is offered here because this is also where
-  // stale lines accumulate — ported-away numbers, early test entries — and the device page
-  // cannot reach a line whose reader is absent.
+function AbsentLines({ lines, tariffs, onChanged, showToast }) {
   const { t } = useI18n()
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(true)
+  const [expanded, setExpanded] = useState(null)
   const [busy, setBusy] = useState('')
 
   const remove = async (line) => {
@@ -159,8 +237,6 @@ function AbsentLines({ lines, onChanged, showToast }) {
     }
     setBusy(line.instance)
     try {
-      // History is preserved: these are old numbers, and their message log is often the only
-      // remaining record of what they were used for.
       await api.deleteInstance(line.instance, false)
       showToast?.(t('SIM line deleted; history preserved.'))
       onChanged?.()
@@ -181,27 +257,43 @@ function AbsentLines({ lines, onChanged, showToast }) {
       {lines.map(line => {
         const expiry = line.days_to_expiry
         const tone = expiry === null ? '' : expiry <= 3 ? 'crit' : expiry <= 7 ? 'warn' : ''
-        return <div key={line.instance} className="hover-row u-keepalive-absent-row"
-          style={{ padding: '11px 16px', fontSize: 13,
-            borderBottom: '1px solid var(--border)', opacity: .75 }}>
-          <Cell sub={line.msisdn || t('number unknown')}>
-            <b style={{ fontSize: 14 }}>{line.name}</b>
-            {line.carrier ? <span style={{ color: 'var(--text-mute)', fontWeight: 400 }}> · {line.carrier}</span> : null}
-          </Cell>
-          <Cell sub={t('SIM not in the gateway')}>
-            <span className="u-badge cap-off"><i className="u-dot" />{t('Absent')}</span>
-          </Cell>
-          <Cell sub={line.allowance?.updated_ts ? fmtDate(line.allowance.updated_ts) : t('not queried')}>
-            {line.allowance?.balance || <span style={{ color: 'var(--text-mute)' }}>{t('Unknown')}</span>}
-          </Cell>
-          <Cell tone={tone} sub={expiry !== null ? t('{days} days left', { days: expiry }) : null}>
-            {line.allowance?.valid_until || <span style={{ color: 'var(--text-mute)' }}>{t('Unknown')}</span>}
-          </Cell>
-          <button className="btn btn-danger-outline" style={{ padding: '4px 12px', fontSize: 12 }}
-            disabled={busy === line.instance} onClick={() => remove(line)}>
-            {busy === line.instance ? t('Deleting…') : t('Delete')}
-          </button>
-        </div>
+        const isOpen = expanded === line.instance
+        const displayCarrier = line.carrier_label || line.carrier
+        return <React.Fragment key={line.instance}>
+          <div className="hover-row u-keepalive-absent-row"
+            style={{ padding: '11px 16px', fontSize: 13, cursor: 'pointer',
+              borderBottom: '1px solid var(--border)', opacity: isOpen ? 1 : .86,
+              background: isOpen ? 'var(--hover)' : undefined }}
+            onClick={() => setExpanded(isOpen ? null : line.instance)}>
+            <Cell sub={line.msisdn || t('number unknown')}>
+              <b style={{ fontSize: 14 }}>{line.name}</b>
+              {displayCarrier ? <span style={{ color: 'var(--text-mute)', fontWeight: 400 }}> · {displayCarrier}</span> : null}
+            </Cell>
+            <Cell sub={t('SIM not in the gateway')}>
+              <span className="u-badge cap-off"><i className="u-dot" />{t('Absent')}</span>
+            </Cell>
+            <Cell sub={line.allowance?.updated_ts ? fmtDate(line.allowance.updated_ts) : t('not queried')}>
+              {line.allowance?.balance || <span style={{ color: 'var(--text-mute)' }}>{t('Unknown')}</span>}
+            </Cell>
+            <Cell tone={tone} sub={expiry !== null ? t('{days} days left', { days: expiry }) : null}>
+              {line.allowance?.valid_until || <span style={{ color: 'var(--text-mute)' }}>{t('Unknown')}</span>}
+            </Cell>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }} onClick={e => e.stopPropagation()}>
+              <button className="btn btn-danger-outline" style={{ padding: '4px 12px', fontSize: 12 }}
+                disabled={busy === line.instance} onClick={() => remove(line)}>
+                {busy === line.instance ? t('Deleting…') : t('Delete')}
+              </button>
+              <span style={{ color: 'var(--text-mute)', fontSize: 11, cursor: 'pointer' }}
+                onClick={() => setExpanded(isOpen ? null : line.instance)}>{isOpen ? '▾' : '▸'}</span>
+            </div>
+          </div>
+          {isOpen ? <div style={{ borderBottom: '1px solid var(--border)', background: 'var(--hover)', padding: '16px 18px' }}>
+            <div className="u-allowance-tariff-grid">
+              <AllowancePanel instanceId={line.instance} readOnly={true} onUpdated={onChanged} showToast={showToast} />
+              <TariffCard lineCarrierKey={line.carrier_key} tariffs={tariffs} />
+            </div>
+          </div> : null}
+        </React.Fragment>
       })}
       <p className="u-hint" style={{ padding: '10px 16px' }}>
         {t('Insert one of these SIMs into a reader or modem and its line becomes manageable again. Delete is for lines you no longer own — a ported-away number, or an entry left over from testing.')}
@@ -213,12 +305,24 @@ function AbsentLines({ lines, onChanged, showToast }) {
 export default function Keepalive({ showToast }) {
   const { t } = useI18n()
   const [rows, setRows] = useState(null)
+  const [tariffs, setTariffs] = useState([])
   const [loadError, setLoadError] = useState(false)
   const [open, setOpen] = useState(null)
+  const initializedOpen = useRef(false)
 
   const load = useCallback(async () => {
-    try { setRows((await api.keepaliveSummary()).lines || []); setLoadError(false) }
-    catch (error) { showToast?.(error.message); setLoadError(true) }
+    try {
+      const data = await api.keepaliveSummary()
+      const list = data.lines || []
+      setRows(list)
+      setTariffs(data.tariffs || [])
+      if (!initializedOpen.current) {
+        const firstPresent = list.find(r => r.in_gateway)
+        if (firstPresent) setOpen(firstPresent.instance)
+        initializedOpen.current = true
+      }
+      setLoadError(false)
+    } catch (error) { showToast?.(error.message); setLoadError(true) }
   }, [showToast])
   useEffect(() => { load(); const id = setInterval(load, 30000); return () => clearInterval(id) }, [load])
 
@@ -226,10 +330,6 @@ export default function Keepalive({ showToast }) {
   if (!rows.length) return <div className="u-empty"><div className="u-empty-icon">◷</div>
     <h3>{t('No lines yet')}</h3><p>{t('Add a SIM line first; its balance and number keeping show up here.')}</p></div>
 
-  // There are always more configured lines than card slots. Counting a SIM that is out of the
-  // gateway as "needs attention" would show a number nobody can act on, so the keeping metrics
-  // are scoped to what is actually in the box. Expiry is not: a SIM expiring on a shelf is a
-  // real loss, and arguably the one most worth surfacing.
   const present = rows.filter(r => r.in_gateway)
   const absent = rows.filter(r => !r.in_gateway)
   const metrics = {
@@ -242,9 +342,7 @@ export default function Keepalive({ showToast }) {
   const statusCell = (line) => {
     const k = line.keepalive
     if (!k.enabled) {
-      const idle = k.last_registered_ts ? Math.floor((Date.now() / 1000 - k.last_registered_ts) / DAY) : null
-      return <Cell tone="warn">{t('Off')}
-        {idle !== null && idle > 60 ? <></> : null}</Cell>
+      return <Cell tone="warn">{t('Off')}</Cell>
     }
     const map = {
       ok: ['ok', t('OK')], failed: ['crit', t('Failed')],
@@ -274,11 +372,12 @@ export default function Keepalive({ showToast }) {
         const online = line.state === 'OK'
         const expiry = line.days_to_expiry
         const expiryTone = expiry === null ? '' : expiry <= 3 ? 'crit' : expiry <= 7 ? 'warn' : ''
+        const displayCarrier = line.carrier_label || line.carrier
         return <React.Fragment key={line.instance}>
           <div className="u-keepalive-row" style={{ borderBottom: '1px solid var(--border)', fontSize: 13, cursor: 'pointer', background: isOpen ? 'var(--hover)' : undefined }}
             onClick={() => setOpen(isOpen ? null : line.instance)}>
             <Cell sub={line.msisdn || t('number unknown')}><b style={{ fontSize: 14 }}>{line.name}</b>
-              {line.carrier ? <span style={{ color: 'var(--text-mute)', fontWeight: 400 }}> · {line.carrier}</span> : null}</Cell>
+              {displayCarrier ? <span style={{ color: 'var(--text-mute)', fontWeight: 400 }}> · {displayCarrier}</span> : null}</Cell>
             <div><span className={`u-badge ${online ? 'cap-on' : 'cap-error'}`}><i className="u-dot" />{online ? t('Online') : t('Offline')}</span></div>
             <Cell tone={online ? 'ok' : 'crit'}
               sub={line.uptime_ratio !== null && line.uptime_ratio !== undefined
@@ -294,13 +393,16 @@ export default function Keepalive({ showToast }) {
             {statusCell(line)}
             <div style={{ color: 'var(--text-mute)', fontSize: 11, textAlign: 'center' }}>{isOpen ? '▾' : '▸'}</div>
           </div>
-          {isOpen ? <div style={{ borderBottom: '1px solid var(--border)', background: 'var(--hover)', padding: '16px 18px' }} className="u-keepalive-detail-grid">
-            <div>
-              <div className="card u-panel">
-                <h4 style={{ margin: '0 0 8px', fontSize: 14 }}>{t('Balance and allowance')}</h4>
-                <AllowancePanel instanceId={line.instance} showToast={showToast} />
+          {isOpen ? <div style={{ borderBottom: '1px solid var(--border)', background: 'var(--hover)', padding: '16px 18px' }} className="u-keepalive-expanded">
+            <div className="u-allowance-tariff-grid">
+              <AllowancePanel instanceId={line.instance} onUpdated={load} showToast={showToast} />
+              <TariffCard lineCarrierKey={line.carrier_key} tariffs={tariffs} />
+            </div>
+            <div className="u-keepalive-detail-grid" style={{ marginTop: 14 }}>
+              <div onClick={e => e.stopPropagation()}>
+                <KeepaliveForm line={line} onSaved={load} showToast={showToast} />
               </div>
-              <div className="card u-panel" style={{ marginTop: 12 }}>
+              <div className="card u-panel" style={{ alignSelf: 'start' }}>
                 <h4 style={{ margin: '0 0 8px', fontSize: 14 }}>{t('Last run')}</h4>
                 {line.keepalive.last_run_ts
                   ? <div className="u-detail" style={{ borderBottom: 0 }}>
@@ -309,14 +411,11 @@ export default function Keepalive({ showToast }) {
                   : <p className="u-muted" style={{ margin: 0, fontSize: 12 }}>{t('Never run yet.')}</p>}
               </div>
             </div>
-            <div onClick={e => e.stopPropagation()}>
-              <KeepaliveForm line={line} onSaved={load} showToast={showToast} />
-            </div>
           </div> : null}
         </React.Fragment>
       })}
     </div>
-    {absent.length > 0 && <AbsentLines lines={absent} onChanged={load} showToast={showToast} />}
+    {absent.length > 0 && <AbsentLines lines={absent} tariffs={tariffs} onChanged={load} showToast={showToast} />}
 
     <p className="u-hint">
       {t('Number keeping performs one real, chargeable action on your SIM at the interval you set — charged at your carrier’s rate. A free balance lookup does not count as usage with most carriers and cannot keep a prepaid number alive.')}

@@ -365,6 +365,13 @@ def init():
                     body TEXT NOT NULL,
                     updated_ts INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS allowance_auto_config (
+                    instance TEXT PRIMARY KEY,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    interval_hours INTEGER NOT NULL DEFAULT 24,
+                    last_attempt_ts INTEGER NOT NULL DEFAULT 0,
+                    updated_ts INTEGER NOT NULL DEFAULT 0
+                );
                 CREATE TABLE IF NOT EXISTS allowance_queries (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     instance TEXT NOT NULL,
@@ -1437,12 +1444,63 @@ def delete_allowance_query_rule(instance: str) -> bool:
         return cur.rowcount > 0
 
 
+def get_allowance_auto_config(instance: str) -> dict | None:
+    with _lock, _conn() as c:
+        try:
+            row = c.execute(
+                "SELECT enabled,interval_hours,last_attempt_ts,updated_ts "
+                "FROM allowance_auto_config WHERE instance=?",
+                (str(instance),),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+    if not row:
+        return None
+    return {
+        "enabled": bool(row["enabled"]),
+        "interval_hours": int(row["interval_hours"] or 24),
+        "last_attempt_ts": int(row["last_attempt_ts"] or 0),
+        "updated_ts": int(row["updated_ts"] or 0),
+    }
+
+
+def save_allowance_auto_config(instance: str, enabled: bool,
+                               interval_hours: int = 24) -> dict:
+    stamp = int(time.time())
+    hours = max(1, min(720, int(interval_hours or 24)))
+    with _lock, _conn() as c:
+        c.execute(
+            "INSERT INTO allowance_auto_config(instance,enabled,interval_hours,last_attempt_ts,updated_ts) "
+            "VALUES(?,?,?,0,?) ON CONFLICT(instance) DO UPDATE SET "
+            "enabled=excluded.enabled,interval_hours=excluded.interval_hours,updated_ts=excluded.updated_ts",
+            (str(instance), 1 if enabled else 0, hours, stamp),
+        )
+    return get_allowance_auto_config(instance) or {
+        "enabled": bool(enabled), "interval_hours": hours,
+        "last_attempt_ts": 0, "updated_ts": stamp,
+    }
+
+
+def touch_allowance_auto_attempt(instance: str, ts: int | None = None,
+                                 default_enabled: bool = True,
+                                 default_hours: int = 24) -> None:
+    stamp = int(ts or time.time())
+    with _lock, _conn() as c:
+        c.execute(
+            "INSERT INTO allowance_auto_config(instance,enabled,interval_hours,last_attempt_ts,updated_ts) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(instance) DO UPDATE SET "
+            "last_attempt_ts=excluded.last_attempt_ts",
+            (str(instance), 1 if default_enabled else 0, max(1, int(default_hours or 24)),
+             stamp, stamp),
+        )
+
+
 def clear_allowance_data(instance: str) -> None:
     """Remove SIM-specific cached usage and query settings before a reusable line id is freed."""
     with _lock, _conn() as c:
-        for table in ("line_allowances", "allowance_query_rules", "allowance_queries",
-                      "allowance_reminders", "line_keepalive", "keepalive_runs_claim",
-                      "voicemails"):
+        for table in ("line_allowances", "allowance_query_rules", "allowance_auto_config",
+                      "allowance_queries", "allowance_reminders", "line_keepalive",
+                      "keepalive_runs_claim", "voicemails"):
             # Some recovery/tests open a minimal legacy DB before init() has created these
             # optional tables. Line deletion must still succeed in that degraded state.
             try:

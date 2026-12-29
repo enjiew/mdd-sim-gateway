@@ -1,8 +1,10 @@
 {% set local_eps = [] %}
 {% set local_users = [] %}
-{% if webrtc_enable %}{% set _ = local_eps.append('PJSIP/' ~ webrtc_user) %}{% set _ = local_users.append(webrtc_user) %}{% endif %}
-{% for ext in (external_sip or []) %}{% set _ = local_eps.append('PJSIP/' ~ ext.username) %}{% set _ = local_users.append(ext.username) %}{% endfor %}
+{% set parallel_local_eps = [] %}
+{% if webrtc_enable %}{% set _ = local_eps.append('PJSIP/' ~ webrtc_user) %}{% set _ = local_users.append(webrtc_user) %}{% set _ = parallel_local_eps.append('Local/' ~ webrtc_user ~ '@mdd-ring-webrtc') %}{% endif %}
+{% for ext in (external_sip or []) %}{% set _ = local_eps.append('PJSIP/' ~ ext.username) %}{% set _ = local_users.append(ext.username) %}{% set _ = parallel_local_eps.append('Local/' ~ ext.username ~ '@mdd-ring-ext') %}{% endfor %}
 {% set dialstr = local_eps | join('&') %}
+{% set use_parallel_local = (external_sip | default([]) | length > 0) and (local_users | length > 1) %}
 {% set inbound_ring_seconds = vm_ring_seconds if vm_enabled else 60 %}
 {# Match every non-empty printable extension without Asterisk's noisy bare `_.` wildcard.
    The leading ASCII character set preserves UUID/GRUU, SIP/TEL and short-code users; the
@@ -31,6 +33,15 @@ same => n,Set(RECFILE=/logs/recordings/rec-${EPOCH}-in-${RECPEER}-${FILTER(0-9A-
 same => n,TryExec(MixMonitor(${RECFILE},b,/usr/local/bin/notify.py call_recording in "${RECPEER}" "${RECFILE}"))
 {% endif %}
 {% if dialstr %}
+{% if use_parallel_local %}
+; 0-second true parallel ring across WebRTC and external SIP (Linphone PushKit):
+; each branch polls its own AOR independently via a Local proxy channel, so already-online
+; terminals ring immediately at t=0 while sleeping terminals (woken by PushKit) join the live
+; ringing call the instant they register. Whichever terminal answers first bridges the call and
+; Asterisk immediately CANCELs every other ringing branch.
+same => n,Set(_BROWSER_PICKUP_DEADLINE=$[${EPOCH}+{{ inbound_ring_seconds }}])
+same => n,Dial({{ parallel_local_eps | join('&') }},{{ inbound_ring_seconds }})
+{% else %}
 ; A push notification is useful only if the caller is still available after the administrator
 ; opens and signs in to the WebUI.  Dial(PJSIP/webrtc) returns CHANUNAVAIL immediately when no
 ; browser Contact exists, which used to end the call before that could happen.  Keep the inbound
@@ -38,40 +49,15 @@ same => n,TryExec(MixMonitor(${RECFILE},b,/usr/local/bin/notify.py call_recordin
 ; during the window is dialled with exactly the time remaining, so this does not extend voicemail
 ; or leave an INVITE alive indefinitely.
 same => n,Set(BROWSER_PICKUP_DEADLINE=$[${EPOCH}+{{ inbound_ring_seconds }}])
-{% if external_sip %}
-; Give a sleeping external SIP client (Linphone PushKit) up to 4s to wake and register
-; before locking Dial() onto the browser alone, so WebUI and CallKit ring together.
-same => n,Set(EXT_WAKE_DEADLINE=$[${EPOCH}+4])
-{% endif %}
-{% if local_users | length == 1 %}
-same => n(wait_browser),Set(BROWSER_CONTACTS=${PJSIP_DIAL_CONTACTS({{ local_users[0] }})})
+{% if external_sip and not webrtc_enable %}
+same => n(wait_browser),Set(EXT_C=${PJSIP_DIAL_CONTACTS({{ local_users[0] }})})
+same => n,GotoIf($[${LEN(${EXT_C})}=0]?wait_retry)
+same => n,Set(BROWSER_CONTACTS=PJSIP/{{ local_users[0] }})
+same => n,Goto(dial_browser)
 {% else %}
-same => n(wait_browser),Set(BROWSER_CONTACTS=)
-same => n,Set(EXT_READY=0)
-{% if webrtc_enable %}
-same => n,Set(EP_C=${PJSIP_DIAL_CONTACTS({{ webrtc_user }})})
-same => n,GotoIf($[${LEN(${EP_C})}=0]?ep_webrtc_done)
-same => n,Set(BROWSER_CONTACTS=${EP_C})
-same => n(ep_webrtc_done),NoOp()
-{% endif %}
-{% for ext in (external_sip or []) %}
-; Check registration via PJSIP_DIAL_CONTACTS(), but dial bare PJSIP/<user> so RFC 8599
-; push params containing '&' (pn-prid=...:voip&...:remote;pn-param=...&remote) are never
-; split by Asterisk Dial()'s '&' target delimiter.
-same => n,Set(EXT_C=${PJSIP_DIAL_CONTACTS({{ ext.username }})})
-same => n,GotoIf($[${LEN(${EXT_C})}=0]?ep_ext_done_{{ loop.index }})
-same => n,Set(EXT_READY=1)
-same => n,GotoIf($[${LEN(${BROWSER_CONTACTS})}=0]?ep_ext_first_{{ loop.index }})
-same => n,Set(BROWSER_CONTACTS=${BROWSER_CONTACTS}&PJSIP/{{ ext.username }})
-same => n,Goto(ep_ext_done_{{ loop.index }})
-same => n(ep_ext_first_{{ loop.index }}),Set(BROWSER_CONTACTS=PJSIP/{{ ext.username }})
-same => n(ep_ext_done_{{ loop.index }}),NoOp()
-{% endfor %}
-{% endif %}
-{% if external_sip %}
-same => n,GotoIf($["${EXT_READY}"!="1" & ${EPOCH}<${EXT_WAKE_DEADLINE}]?wait_retry)
-{% endif %}
+same => n(wait_browser),Set(BROWSER_CONTACTS=${PJSIP_DIAL_CONTACTS({{ local_users[0] }})})
 same => n,GotoIf($[${LEN(${BROWSER_CONTACTS})}>0]?dial_browser)
+{% endif %}
 same => n(wait_retry),GotoIf($[${EPOCH}>=${BROWSER_PICKUP_DEADLINE}]?unanswered)
 same => n,Wait(0.5)
 same => n,Goto(wait_browser)
@@ -81,6 +67,7 @@ same => n,Dial(${BROWSER_CONTACTS},${BROWSER_PICKUP_REMAINING})
 ; A Contact can disappear between the poll and Dial().  Resume waiting only for that transport
 ; race; a real decline/busy/no-answer remains the user's final decision.
 same => n,GotoIf($["${DIALSTATUS}"="CHANUNAVAIL" & ${EPOCH}<${BROWSER_PICKUP_DEADLINE}]?wait_browser)
+{% endif %}
 {% if vm_enabled %}
 ; BUSY here means the softphone DECLINED: the user was present and said no, so recording a
 ; message would be the opposite of what they asked for. Everything else reaching this point
@@ -118,6 +105,45 @@ exten => t,1,Hangup()
 exten => h,1,Gosub(hangup-by,s,1)
 same => n,TrySystem(/usr/local/bin/notify.py call_result in "${CALLPEER}" "${DIALSTATUS}" "${HANGUPCAUSE}" "${GOSUB_RETVAL}" &)
 same => n,Hangup()
+
+{% if use_parallel_local %}
+{% if webrtc_enable %}
+[mdd-ring-webrtc]
+exten => {{ webrtc_user }},1,NoOp(Parallel ring branch: WebRTC {{ webrtc_user }})
+same => n(poll),Set(EP_C=${PJSIP_DIAL_CONTACTS({{ webrtc_user }})})
+same => n,GotoIf($[${LEN(${EP_C})}>0]?dial)
+same => n,GotoIf($[${EPOCH}>=${BROWSER_PICKUP_DEADLINE}]?done)
+same => n,Wait(0.3)
+same => n,Goto(poll)
+same => n(dial),Set(REM=$[${BROWSER_PICKUP_DEADLINE}-${EPOCH}])
+same => n,GotoIf($[${REM}<=0]?done)
+same => n,Dial(${EP_C},${REM})
+same => n,GotoIf($["${DIALSTATUS}"="CHANUNAVAIL" & ${EPOCH}<${BROWSER_PICKUP_DEADLINE}]?poll)
+same => n,GotoIf($["${DIALSTATUS}"="BUSY"]?busy)
+same => n(done),Hangup(19)
+same => n(busy),Hangup(17)
+exten => h,1,Hangup()
+{% endif %}
+
+[mdd-ring-ext]
+{% for ext in (external_sip or []) %}
+exten => {{ ext.username }},1,NoOp(Parallel ring branch: external SIP {{ ext.username }})
+same => n(poll_{{ loop.index }}),Set(EXT_C=${PJSIP_DIAL_CONTACTS({{ ext.username }})})
+same => n,GotoIf($[${LEN(${EXT_C})}>0]?dial_{{ loop.index }})
+same => n,GotoIf($[${EPOCH}>=${BROWSER_PICKUP_DEADLINE}]?done_{{ loop.index }})
+same => n,Wait(0.3)
+same => n,Goto(poll_{{ loop.index }})
+same => n(dial_{{ loop.index }}),Set(REM=$[${BROWSER_PICKUP_DEADLINE}-${EPOCH}])
+same => n,GotoIf($[${REM}<=0]?done_{{ loop.index }})
+; Dial bare PJSIP/{{ ext.username }} so RFC 8599 push params containing '&' are never split.
+same => n,Dial(PJSIP/{{ ext.username }},${REM})
+same => n,GotoIf($["${DIALSTATUS}"="CHANUNAVAIL" & ${EPOCH}<${BROWSER_PICKUP_DEADLINE}]?poll_{{ loop.index }})
+same => n,GotoIf($["${DIALSTATUS}"="BUSY"]?busy_{{ loop.index }})
+same => n(done_{{ loop.index }}),Hangup(19)
+same => n(busy_{{ loop.index }}),Hangup(17)
+{% endfor %}
+exten => h,1,Hangup()
+{% endif %}
 
 {% if vm_enabled %}
 ; ===== Voicemail =====

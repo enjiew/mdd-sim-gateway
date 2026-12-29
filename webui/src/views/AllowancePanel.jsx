@@ -8,8 +8,16 @@ const FIELDS = [
   ['valid_until', 'Valid until'], ['activated_at', 'Activated at'],
 ]
 const EMPTY = Object.fromEntries(FIELDS.map(([key]) => [key, '']))
+const AUTO_INTERVALS = [12, 24, 72, 168]
 
-export default function AllowancePanel({ instanceId, mode = 'overview', transport = 'auto', showToast }) {
+export default function AllowancePanel({
+  instanceId,
+  mode = 'overview',
+  transport = 'auto',
+  readOnly = false,
+  onUpdated,
+  showToast,
+}) {
   const { t, language } = useI18n()
   const [value, setValue] = useState({ ...EMPTY })
   const [draft, setDraft] = useState({ ...EMPTY })
@@ -56,6 +64,7 @@ export default function AllowancePanel({ instanceId, mode = 'overview', transpor
       const result = await api.saveAllowance(instanceId, draft)
       setValue(result.allowance); setDraft(result.allowance); setEditing(false)
       toast(t('Allowance data saved'))
+      onUpdated?.()
     } catch (error) { toast(`${t('Save failed')}: ${error.message}`) }
     finally { setBusy(false) }
   }
@@ -73,6 +82,7 @@ export default function AllowancePanel({ instanceId, mode = 'overview', transpor
         if (next.source === 'sms' && Number(next.updated_ts || 0) > Number(previousTs || 0)) {
           clearInterval(pollRef.current)
           toast(t('Allowance reply received and cached'))
+          onUpdated?.()
         }
       } catch { /* keep the bounded poll alive */ }
       if (attempts >= 24) clearInterval(pollRef.current)
@@ -86,7 +96,10 @@ export default function AllowancePanel({ instanceId, mode = 'overview', transpor
       return
     }
     const { recipient, body } = rule.effective
-    if (!window.confirm(t('Send “{body}” to {recipient} to query the allowance? SMS charges may apply.', { body, recipient }))) return
+    const confirmMsg = rule.free_query
+      ? t('Send “{body}” to {recipient} over Wi-Fi Calling to refresh allowance? (Free carrier short code)', { body, recipient })
+      : t('Send “{body}” to {recipient} to query the allowance? SMS charges may apply.', { body, recipient })
+    if (!window.confirm(confirmMsg)) return
     setBusy(true)
     const previousTs = value.updated_ts
     try {
@@ -107,6 +120,7 @@ export default function AllowancePanel({ instanceId, mode = 'overview', transpor
       const result = await api.saveAllowanceQueryRule(instanceId, ruleDraft)
       setRule(result.rule); setRuleDraft(result.rule.effective); setEditingRule(false)
       toast(t('Allowance query method saved'))
+      onUpdated?.()
     } catch (error) { toast(`${t('Save failed')}: ${error.message}`) }
     finally { setBusy(false) }
   }
@@ -120,23 +134,79 @@ export default function AllowancePanel({ instanceId, mode = 'overview', transpor
       const effective = result.rule.effective || {}
       setRuleDraft({ recipient: effective.recipient || '', body: effective.body || '' })
       setEditingRule(false); toast(t('Default query method restored'))
+      onUpdated?.()
     } catch (error) { toast(`${t('Restore failed')}: ${error.message}`) }
+    finally { setBusy(false) }
+  }
+
+  const saveAuto = async (enabled, intervalHours) => {
+    setBusy(true)
+    try {
+      const result = await api.saveAllowanceAuto(instanceId, {
+        enabled: !!enabled,
+        interval_hours: Number(intervalHours || 24),
+      })
+      setRule(result.rule)
+      toast(enabled ? t('Automatic VoWiFi balance refresh enabled') : t('Automatic balance refresh paused'))
+      onUpdated?.()
+    } catch (error) { toast(`${t('Save failed')}: ${error.message}`) }
     finally { setBusy(false) }
   }
 
   const updated = value.updated_ts
     ? new Date(value.updated_ts * 1000).toLocaleString(language === 'zh' ? 'zh-CN' : 'en-GB') : t('Not recorded')
   const compact = mode === 'messages'
-  if (loading) return <div className="card" role="status" style={{ padding: compact ? 12 : 14, marginTop: compact ? 0 : 12, marginBottom: compact ? 12 : 0 }}>{t('Loading')}…</div>
-  if (loadError) return <div className="card u-error" style={{ padding: compact ? 12 : 14, marginTop: compact ? 0 : 12, marginBottom: compact ? 12 : 0 }}>{t('Loading failed')}</div>
-  return <div className="card" style={{ padding: compact ? 12 : 14, marginTop: compact ? 0 : 12, marginBottom: compact ? 12 : 0 }}>
-    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-      <div style={{ flex: 1, minWidth: 180 }}><b>{t('Balance and allowance')}</b>
-        <div style={{ color: 'var(--text-mute)', fontSize: 11 }}>{t('Updated')}: {updated}{value.source === 'sms' ? ` · ${t('Carrier SMS')}` : ''}</div></div>
+  const autoCfg = rule?.auto || { enabled: false, interval_hours: 24 }
+  const eff = rule?.effective
+
+  if (loading) return <div className="card u-panel" role="status">{t('Loading')}…</div>
+  if (loadError) return <div className="card u-panel u-error">{t('Loading failed')}</div>
+  return <div className="card u-panel u-allowance-card">
+    <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, flexWrap: 'wrap' }}>
+      <div style={{ flex: 1, minWidth: 160 }}>
+        <h4 style={{ margin: 0, fontSize: 14 }}>{t('Balance and allowance')}</h4>
+        <div style={{ color: 'var(--text-mute)', fontSize: 11, marginTop: 2 }}>
+          {t('Updated')}: {updated}{value.source === 'sms' ? ` · ${t('Carrier SMS')}` : ''}
+        </div>
+      </div>
       {mode === 'overview' && <button className="btn btn-ghost" disabled={busy} onClick={() => { setDraft({ ...EMPTY, ...value }); setEditing(!editing) }}>{editing ? t('Cancel') : t('Edit')}</button>}
-      <button className="btn btn-primary" disabled={busy} onClick={query}>{busy ? t('Working…') : t('Query allowance')}</button>
+      {!readOnly && <button className="btn btn-primary" disabled={busy} onClick={query}>{busy ? t('Working…') : t('Query allowance')}</button>}
       <button className="btn btn-ghost" disabled={busy} onClick={() => setEditingRule(!editingRule)}>{t('Query settings')}</button>
     </div>
+
+    {mode === 'overview' && <div className="u-allowance-auto-bar">
+      <label className="u-allowance-auto-toggle">
+        <input
+          type="checkbox"
+          className="u-toggle"
+          disabled={busy || !eff}
+          checked={!!autoCfg.enabled && !!eff}
+          onChange={e => saveAuto(e.target.checked, autoCfg.interval_hours)}
+        />
+        <span>{t('Auto refresh over VoWiFi')}</span>
+      </label>
+      <div className="u-allowance-auto-meta">
+        {eff ? <>
+          <select
+            aria-label={t('Auto refresh interval')}
+            disabled={busy || !autoCfg.enabled}
+            value={AUTO_INTERVALS.includes(Number(autoCfg.interval_hours)) ? Number(autoCfg.interval_hours) : 24}
+            onChange={e => saveAuto(autoCfg.enabled, Number(e.target.value))}
+          >
+            <option value={12}>{t('Every 12 hours')}</option>
+            <option value={24}>{t('Every 24 hours')}</option>
+            <option value={72}>{t('Every 3 days')}</option>
+            <option value={168}>{t('Every 7 days')}</option>
+          </select>
+          <span className={`u-tariff-chip ${rule?.free_query ? 'is-free' : ''}`}>
+            {rule?.free_query
+              ? t('Free SMS · {body} → {recipient}', { body: eff.body, recipient: eff.recipient })
+              : `${eff.body} → ${eff.recipient}`}
+          </span>
+        </> : <span className="u-muted" style={{ fontSize: 11 }}>{t('Configure query settings to enable auto refresh')}</span>}
+      </div>
+    </div>}
+
     {!editing && <div className="u-details cols" style={compact ? {
       marginTop: 10, gridTemplateColumns: 'repeat(6, minmax(110px, 1fr))',
       gap: '0 14px', overflowX: 'auto',

@@ -479,6 +479,8 @@ class Hub:
         # Lines with a number-keeping run in flight. The claim ledger stops a *restart* from
         # repeating a run; this stops two pollers in one process from overlapping on one.
         self._keepalive_running: set[str] = set()
+        # Lines with an automatic free VoWiFi balance query in flight.
+        self._allowance_auto_running: set[str] = set()
         # Per-reader serialization for PC/SC APDU access (sim.read_card / PIN / lpac).
         # lpac opens SCARD_SHARE_EXCLUSIVE; concurrent connect/APDU on the same reader
         # fails with sharing violations or corrupts eUICC sessions.
@@ -2818,6 +2820,7 @@ async def _poll_instance_status(inst: dict) -> None:
             asyncio.create_task(_verify_ims_msisdn(iid, inst))
         if st["state"] == "OK":
             asyncio.create_task(_maybe_run_keepalive(iid, inst))
+            asyncio.create_task(_maybe_auto_query_allowance(iid, inst))
         st = apply_health(iid, inst, st, runtime.get("container_id"))
         if st.get("state") == "OK":
             _remember_exit_carried_ims(inst)
@@ -7595,9 +7598,30 @@ async def api_sms_send(iid: str, body: dict):
         raise HTTPException(422, "recipient and non-empty message body are required")
     if transport not in {"auto", "vowifi", "cellular"}:
         raise HTTPException(422, "transport must be auto, vowifi, or cellular")
+    # If the user manually sends the carrier's allowance query SMS (e.g. BAL -> 888),
+    # record an explicit query so the incoming reply updates the allowance card automatically.
+    tracked_query = None
+    try:
+        inst = cfg.get_instance(str(iid))
+        if inst:
+            rule = _allowance_rule({**inst, "id": str(iid)})
+            eff = rule.get("effective") or {}
+            if (eff and str(eff.get("recipient") or "") == to
+                    and str(eff.get("body") or "").strip().casefold() == text.strip().casefold()):
+                tracked_query = store.start_allowance_query(
+                    str(iid), eff["recipient"], eff["body"],
+                    rule.get("carrier_key") or "", transport)
+    except Exception:
+        tracked_query = None
     result = await send_sms_on_line(iid, to, text, transport)
     if result.pop("unavailable", False):
+        if tracked_query:
+            store.set_allowance_query_status(tracked_query["id"], "failed")
         raise HTTPException(409, result["error"])
+    if tracked_query:
+        store.set_allowance_query_status(
+            tracked_query["id"], "sent" if result.get("ok") else
+            "unknown" if result.get("uncertain") else "failed")
     return result
 
 
@@ -7651,6 +7675,23 @@ def api_allowance_query_rule_reset(iid: str):
     inst = _allowance_instance(iid)
     store.delete_allowance_query_rule(str(iid))
     return {"rule": _allowance_rule(inst)}
+
+
+@app.put("/api/instances/{iid}/allowance/auto")
+def api_allowance_auto_save(iid: str, body: dict):
+    inst = _allowance_instance(iid)
+    try:
+        enabled, interval_hours = allowance.validate_auto_config(
+            (body or {}).get("enabled"), (body or {}).get("interval_hours"))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    store.save_allowance_auto_config(str(iid), enabled, interval_hours)
+    return {"rule": _allowance_rule(inst)}
+
+
+@app.get("/api/allowance/tariffs")
+def api_allowance_tariffs():
+    return {"tariffs": allowance.tariff_catalog()}
 
 
 @app.post("/api/instances/{iid}/allowance/query")
@@ -7979,6 +8020,60 @@ async def _maybe_run_keepalive(iid: str, inst: dict) -> None:
         log.debug("keepalive scheduling failed instance=%s: %r", iid, exc)
 
 
+async def _maybe_auto_query_allowance(iid: str, inst: dict) -> None:
+    """Automatically refresh balance/allowance over VoWiFi when enabled and stale.
+
+    Runs only while the line is confirmed registered on VoWiFi (`state == "OK"`), uses
+    strictly `vowifi` transport (never paid cellular roaming), and enforces a 1-hour
+    cooldown between attempts so carrier hiccups never loop.
+    """
+    iid = str(iid)
+    if iid in hub._allowance_auto_running:
+        return
+    try:
+        rule = _allowance_rule(inst)
+        effective = rule.get("effective") or {}
+        auto = rule.get("auto") or {}
+        if not effective or not auto.get("enabled"):
+            return
+        now = int(time.time())
+        interval_sec = max(3600, int(auto.get("interval_hours") or 24) * 3600)
+        snapshot = await asyncio.to_thread(store.get_allowance, iid)
+        updated_ts = int(snapshot.get("updated_ts") or 0)
+        if updated_ts and (now - updated_ts) < interval_sec:
+            return
+        last_attempt = int(auto.get("last_attempt_ts") or 0)
+        latest_q = await asyncio.to_thread(store.latest_allowance_query, iid)
+        latest_started = int((latest_q or {}).get("started_ts") or 0)
+        if max(last_attempt, latest_started) and (now - max(last_attempt, latest_started)) < allowance.AUTO_ATTEMPT_COOLDOWN_SECONDS:
+            return
+
+        hub._allowance_auto_running.add(iid)
+        try:
+            await asyncio.to_thread(
+                store.touch_allowance_auto_attempt, iid, now,
+                bool(auto.get("enabled")), int(auto.get("interval_hours") or 24))
+            query = await asyncio.to_thread(
+                store.start_allowance_query, iid, effective["recipient"],
+                effective["body"], rule.get("carrier_key") or "", "vowifi")
+            result = await send_sms_on_line(iid, effective["recipient"],
+                                            effective["body"], "vowifi")
+            await asyncio.to_thread(
+                store.set_allowance_query_status, query["id"],
+                "sent" if result.get("ok") else
+                "unknown" if result.get("uncertain") else "failed")
+            if result.get("ok") or result.get("uncertain"):
+                updated_snap = await _keepalive_reconcile_reply(iid)
+                await hub.broadcast({"type": "allowance", "instance": iid,
+                                     "allowance": updated_snap})
+                log.info("auto allowance query completed instance=%s carrier=%s balance=%s",
+                         iid, rule.get("carrier_key"), updated_snap.get("balance") or "-")
+        finally:
+            hub._allowance_auto_running.discard(iid)
+    except Exception as exc:  # noqa
+        log.debug("auto allowance query failed instance=%s: %r", iid, exc)
+
+
 @app.post("/api/instances/{iid}/keepalive/run")
 async def api_keepalive_run(iid: str):
     """Run it now, ignoring the schedule but not the safety rules."""
@@ -8071,9 +8166,14 @@ async def api_keepalive_summary():
             "days_to_expiry": ((expiry - datetime.now(_local_tz()).date()).days
                                if expiry else None),
             "has_query_rule": bool((rule or {}).get("effective")),
+            "carrier_key": (rule or {}).get("carrier_key") or "",
+            "carrier_label": (rule or {}).get("carrier_label") or carrier.get("carrier_label") or carrier.get("name") or "",
+            "free_query": bool((rule or {}).get("free_query")),
+            "auto_allowance": (rule or {}).get("auto") or {},
+            "tariff": (rule or {}).get("tariff"),
             "keepalive": _keepalive_view(iid, record, now),
         })
-    return {"lines": rows, "now": now}
+    return {"lines": rows, "tariffs": allowance.tariff_catalog(), "now": now}
 
 
 # ----------------------------- Voicemail -----------------------------

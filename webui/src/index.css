@@ -476,7 +476,194 @@ label:has(>.u-toggle) { display:flex; align-items:center; gap:10px; min-height:3
 .u-keepalive-detail-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.2fr) minmax(300px, 1fr);
-  gap: 18px;
+  gap: 16px;
+}
+.u-allowance-tariff-grid {
+  display: grid;
+  grid-template-columns: minmax(320px, 0.92fr) minmax(380px, 1.18fr);
+  gap: 16px;
+  align-items: start;
+}
+.u-allowance-auto-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--hover);
+  font-size: 12px;
+}
+.u-allowance-auto-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-weight: 600;
+  cursor: pointer;
+}
+.u-allowance-auto-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.u-allowance-auto-meta select {
+  width: auto;
+  min-width: 0;
+  padding: 3px 8px;
+  font-size: 12px;
+  height: auto;
+}
+.u-tariff-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border-strong);
+  color: var(--text-dim);
+  background: var(--panel);
+}
+.u-tariff-chip.is-free {
+  color: #15803d;
+  border-color: rgba(21, 128, 61, 0.35);
+  background: rgba(21, 128, 61, 0.08);
+}
+:root[data-theme="dark"] .u-tariff-chip.is-free {
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.35);
+  background: rgba(52, 211, 153, 0.12);
+}
+:root[data-theme="dark"] .u-tariff-mode.vowifi { color: #34d399; }
+:root[data-theme="dark"] .u-tariff-mode.roaming { color: #fbbf24; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .u-tariff-chip.is-free {
+    color: #34d399;
+    border-color: rgba(52, 211, 153, 0.35);
+    background: rgba(52, 211, 153, 0.12);
+  }
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .u-tariff-mode.vowifi { color: #34d399; }
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .u-tariff-mode.roaming { color: #fbbf24; }
+}
+.u-tariff-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.u-tariff-sub {
+  font-size: 11px;
+  color: var(--text-mute);
+  margin-top: 2px;
+}
+.u-tariff-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.u-tariff-tab {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--input-bg);
+  color: var(--text-dim);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.u-tariff-tab:hover {
+  border-color: var(--primary);
+  color: var(--text);
+}
+.u-tariff-tab.active {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: #fff;
+}
+.u-tariff-query-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--hover);
+  font-size: 12px;
+}
+.u-tariff-query-line span {
+  color: var(--text-mute);
+}
+.u-tariff-query-line b {
+  color: var(--text);
+  font-weight: 600;
+}
+.u-tariff-table-wrap {
+  margin-top: 10px;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.u-tariff-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.u-tariff-table th,
+.u-tariff-table td {
+  padding: 8px 10px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+}
+.u-tariff-table tr:last-child td {
+  border-bottom: 0;
+}
+.u-tariff-table thead th {
+  background: var(--hover);
+  font-weight: 600;
+  color: var(--text);
+}
+.u-tariff-col-item {
+  width: 78px;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--text-dim);
+}
+.u-tariff-mode {
+  display: inline-block;
+  font-size: 12px;
+  font-weight: 700;
+}
+.u-tariff-mode.vowifi {
+  color: #15803d;
+}
+.u-tariff-mode.roaming {
+  color: #b45309;
+}
+.u-tariff-mode-sub {
+  display: block;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--text-mute);
+  margin-top: 1px;
+}
+.u-tariff-note {
+  margin: 10px 0 0;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--text-mute);
 }
 .u-keepalive-absent-row {
   display: grid;
@@ -489,6 +676,12 @@ label:has(>.u-toggle) { display:flex; align-items:center; gap:10px; min-height:3
   display: grid;
   grid-template-columns: minmax(120px, 1fr) minmax(180px, 2fr);
   gap: 8px;
+}
+
+@media (max-width: 1080px) {
+  .u-allowance-tariff-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 @media (max-width: 768px) {

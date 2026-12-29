@@ -94,6 +94,77 @@ class AllowanceTests(unittest.TestCase):
             {"body": "Your current credit balance is £1.01."}])
         self.assertEqual(parsed, {"balance": "£1.01"})
 
+    def test_ctexcel_chinese_multiline_reply_parses_all_fields(self):
+        parsed = allowance.parse_reply("ctexcel", [{
+            "body": (
+                "您当前余额为 £9.25\n"
+                "套餐含UN99CN_2025 有效期至 26/01/2027 00:00, 你还有:\n"
+                " - 499 分钟 英国语音\n"
+                " - 无限 英国短信\n"
+                " - 23.65 GB UK+China 流量\n"
+                " - 5 GB UK+EU+China 流量\n"
+            ),
+        }])
+        self.assertEqual(parsed["balance"], "£9.25")
+        self.assertEqual(parsed["valid_until"], "2027-01-26")
+        self.assertEqual(parsed["voice_remaining"], "499 分钟 英国语音")
+        self.assertEqual(parsed["sms_remaining"], "无限 英国短信")
+        self.assertEqual(
+            parsed["data_remaining"],
+            "23.65 GB UK+China 流量 + 5 GB UK+EU+China 流量",
+        )
+        self.assertEqual(str(allowance.parse_expiry_date(parsed["valid_until"])), "2027-01-26")
+
+    def test_cmlink_and_redpocket_rules_parsers_auto_and_tariffs(self):
+        cmlink = {"id": "3", "name": "uk backup", "mcc": "234", "mnc": "33",
+                  "carrier_identity": {"spn": "CMLink"}}
+        cm_rule = allowance.query_rule(cmlink, {"name": "EE", "specific": False})
+        self.assertEqual(cm_rule["carrier_key"], "cmlink")
+        self.assertEqual(cm_rule["effective"], {"recipient": "10086", "body": "CHECK"})
+        self.assertTrue(cm_rule["free_query"])
+        self.assertTrue(cm_rule["auto"]["enabled"])
+        self.assertEqual(cm_rule["tariff"]["key"], "cmlink")
+
+        cm_parsed = allowance.parse_reply("cmlink", [{
+            "body": "尊敬的用户，您当前余额为£12.50，剩余通话：500分钟，剩余短信：无限，剩余流量：15.5GB，有效期至2027-03-01。"
+        }])
+        self.assertEqual(cm_parsed["balance"], "£12.50")
+        self.assertEqual(cm_parsed["voice_remaining"], "500分钟")
+        self.assertEqual(cm_parsed["sms_remaining"], "无限")
+        self.assertEqual(cm_parsed["data_remaining"], "15.5GB")
+        self.assertEqual(cm_parsed["valid_until"], "2027-03-01")
+
+        rp = {"id": "2", "name": "us line", "mcc": "310", "mnc": "280",
+              "carrier_identity": {"gid1": "4201"}}
+        rp_rule = allowance.query_rule(rp, {"name": "Red Pocket", "specific": True})
+        self.assertEqual(rp_rule["carrier_key"], "redpocket_gsma")
+        self.assertEqual(rp_rule["effective"], {"recipient": "3888", "body": "BAL"})
+        self.assertTrue(rp_rule["free_query"])
+        self.assertTrue(rp_rule["auto"]["enabled"])
+        self.assertEqual(rp_rule["tariff"]["key"], "redpocket_gsma")
+
+        rp_parsed = allowance.parse_reply("redpocket_gsma", [{
+            "body": "Remaining High-Speed Data: 2.8GB, Talk: Unlimited, Texts: 950. Plan expires on 01/28/2027. Wallet Balance: $10.00"
+        }])
+        self.assertEqual(rp_parsed["data_remaining"], "2.8GB")
+        self.assertEqual(rp_parsed["voice_remaining"], "Unlimited")
+        self.assertEqual(rp_parsed["sms_remaining"], "950")
+        self.assertEqual(rp_parsed["valid_until"], "2027-01-28")
+        self.assertEqual(rp_parsed["balance"], "$10.00")
+
+        store.save_allowance_auto_config("2", False, 72)
+        updated = allowance.query_rule(rp, {"name": "Red Pocket", "specific": True})
+        self.assertFalse(updated["auto"]["enabled"])
+        self.assertEqual(updated["auto"]["interval_hours"], 72)
+
+        catalog = allowance.tariff_catalog()
+        keys = {item["key"] for item in catalog}
+        self.assertTrue({"ctexcel", "cmlink", "redpocket_gsma", "ultramobile"}.issubset(keys))
+        for item in catalog:
+            for mode_key in ("vowifi", "roaming_cn"):
+                for field in ("call_out", "call_in", "sms_out", "sms_in", "data"):
+                    self.assertTrue(item[mode_key].get(field), f"missing {item['key']}.{mode_key}.{field}")
+
     def test_unqueried_or_wrong_sender_message_is_not_used(self):
         store.add_message("7", "in", "888", "Your current credit balance is £99.", ts=100)
         self.assertEqual(allowance.reconcile("7", now=101)["balance"], "")
