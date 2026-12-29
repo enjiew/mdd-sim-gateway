@@ -160,6 +160,32 @@ class ExternalSipTests(unittest.TestCase):
         resp2 = sip_tls_proxy.handle_provision_http_request(req_ok)
         self.assertTrue(resp2.startswith(b"HTTP/1.1 404"))
 
+    def test_sip_tls_proxy_active_line_routing_and_push_mirror(self):
+        import asyncio
+
+        async def run():
+            running = {"2": "172.19.0.9"}
+
+            async def resolver(iid):
+                return running.get(iid)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                mgr = sip_tls_proxy.SipTlsProxyManager(resolver, data_dir=tmp)
+                mgr._servers[5061] = (["1", "2"], None, True)
+                iid, ip, cands = await mgr._resolve_active(5061)
+                self.assertEqual((iid, ip, cands), ("2", "172.19.0.9", ["1", "2"]))
+                raw_sip = (
+                    "REGISTER sip:sim.example.test SIP/2.0\r\n"
+                    'Contact: "sim1" <sip:sim1@172.19.0.3:44196;'
+                    "pn-prid=deadbeef1234:voip;pn-provider=apns;"
+                    'pn-param=ABCD1234.org.linphone.phone.voip&remote;transport=tls>\r\n\r\n'
+                )
+                mgr._sniff_to_lines(cands, raw_sip)
+                self.assertEqual(linphone_push.load_cached_contacts(tmp, "1")["sim1"]["pn_provider"], "apns")
+                self.assertEqual(linphone_push.load_cached_contacts(tmp, "2")["sim1"]["pn_provider"], "apns")
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

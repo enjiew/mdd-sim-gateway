@@ -142,13 +142,20 @@ class SipTlsProxyManager:
         """resolve_engine_ip: async (iid: str) -> str | None"""
         self._resolve = resolve_engine_ip
         self._data_dir = data_dir
-        # port -> (iid, asyncio.Server, tls_terminated)
-        self._servers: dict[int, tuple[str, asyncio.AbstractServer, bool]] = {}
+        # port -> (candidates, asyncio.Server, tls_terminated)
+        self._servers: dict[int, tuple[list[str], asyncio.AbstractServer, bool]] = {}
         self._lock = asyncio.Lock()
 
     async def reconcile(self, instances: list[dict]) -> None:
-        """Start/stop per-line TLS listeners to match currently enabled external SIP lines."""
-        desired: dict[int, str] = {}
+        """Start/stop per-line TLS listeners to match currently enabled external SIP lines.
+
+        On a single-reader multi-eSIM setup (switching between UK/US profiles), multiple lines
+        share external SIP credentials on the primary port (5061). The listener on 5061
+        dynamically routes each connection to whichever candidate line's engine is currently
+        running, so one Linphone account follows the active eSIM automatically.
+        """
+        desired: dict[int, list[str]] = {}
+        all_external: list[str] = []
         for inst in instances:
             iid = str(inst.get("id") or "")
             if not iid:
@@ -156,25 +163,40 @@ class SipTlsProxyManager:
             ext = ((inst.get("sip") or {}).get("external") or [])
             if not any(isinstance(a, dict) and a.get("enable") and a.get("username") for a in ext):
                 continue
+            all_external.append(iid)
             ports = inst.get("ports") or {}
             try:
                 port = int(ports.get("sip_tls") or (5061 + int(inst.get("index", 0)) * 10))
             except (TypeError, ValueError):
                 continue
-            if 1024 <= port <= 65535 and port not in desired:
-                desired[port] = iid
+            if 1024 <= port <= 65535:
+                desired.setdefault(port, [])
+                if iid not in desired[port]:
+                    desired[port].append(iid)
+
+        # Ensure primary port 5061 can transparently fall back to any other running external-SIP
+        # line (e.g. Line 2 active while Line 1's eSIM is disabled).
+        if ENGINE_SIP_TLS_PORT in desired:
+            for iid in all_external:
+                if iid not in desired[ENGINE_SIP_TLS_PORT]:
+                    desired[ENGINE_SIP_TLS_PORT].append(iid)
+        elif all_external:
+            desired[ENGINE_SIP_TLS_PORT] = list(all_external)
 
         async with self._lock:
             for port in list(self._servers):
-                cur_iid, server, _ = self._servers[port]
-                if desired.get(port) != cur_iid:
+                if port not in desired:
+                    cur_iids, server, _ = self._servers.pop(port)
                     server.close()
                     try:
                         await server.wait_closed()
                     except Exception:
                         pass
-                    self._servers.pop(port, None)
-                    log.info("sip-tls proxy stopped on :%d (line %s)", port, cur_iid)
+                    log.info("sip-tls proxy stopped on :%d (lines %s)", port, cur_iids)
+                else:
+                    # Update candidate list in place without dropping active sockets.
+                    _old_iids, server, term = self._servers[port]
+                    self._servers[port] = (list(desired[port]), server, term)
 
             host = _bind_host()
             server_ssl = None
@@ -184,44 +206,69 @@ class SipTlsProxyManager:
                 log.warning("sip-tls proxy cert load failed, falling back to L4 passthrough: %s", exc)
             tls_terminated = server_ssl is not None
 
-            for port, iid in desired.items():
+            for port, iids in desired.items():
                 if port in self._servers:
                     continue
                 try:
                     server = await asyncio.start_server(
-                        lambda r, w, line_id=iid, term=tls_terminated: self._handle_client(line_id, r, w, term),
+                        lambda r, w, p=port, term=tls_terminated: self._handle_client(p, r, w, term),
                         host=host,
                         port=port,
                         reuse_address=True,
                         ssl=server_ssl,
                     )
-                    self._servers[port] = (iid, server, tls_terminated)
-                    log.info("sip-tls proxy listening on %s:%d -> line %s:%d (mode=%s)",
-                             host, port, iid, ENGINE_SIP_TLS_PORT,
+                    self._servers[port] = (list(iids), server, tls_terminated)
+                    log.info("sip-tls proxy listening on %s:%d -> lines %s:%d (mode=%s)",
+                             host, port, iids, ENGINE_SIP_TLS_PORT,
                              "tls-inspect" if tls_terminated else "l4-passthrough")
                 except OSError as exc:
-                    log.warning("sip-tls proxy failed to bind %s:%d for line %s: %s",
-                                host, port, iid, exc)
+                    log.warning("sip-tls proxy failed to bind %s:%d for lines %s: %s",
+                                host, port, iids, exc)
 
     async def close(self) -> None:
         async with self._lock:
-            for port, (iid, server, _) in list(self._servers.items()):
+            for port, (iids, server, _) in list(self._servers.items()):
                 server.close()
                 try:
                     await server.wait_closed()
                 except Exception:
                     pass
-                log.info("sip-tls proxy closed on :%d (line %s)", port, iid)
+                log.info("sip-tls proxy closed on :%d (lines %s)", port, iids)
             self._servers.clear()
 
     def active_ports(self) -> dict[str, int]:
-        return {iid: port for port, (iid, _srv, _term) in self._servers.items()}
+        out: dict[str, int] = {}
+        for port, (iids, _srv, _term) in self._servers.items():
+            for iid in iids:
+                out.setdefault(iid, port)
+        return out
 
-    async def _handle_client(self, iid: str,
+    async def _resolve_active(self, port: int) -> tuple[str | None, str | None, list[str]]:
+        entry = self._servers.get(port)
+        candidates = list(entry[0]) if entry else []
+        for iid in candidates:
+            ip = await self._resolve(iid)
+            if ip:
+                return iid, ip, candidates
+        return None, None, candidates
+
+    def _sniff_to_lines(self, target_iids: list[str], text: str) -> None:
+        if not self._data_dir or not target_iids:
+            return
+        if "pn-provider=" not in text and "pn-prid=" not in text and "pn-tok=" not in text:
+            return
+        for line_id in target_iids:
+            try:
+                sniff_sip_push_contacts(self._data_dir, line_id, text)
+            except Exception:
+                pass
+
+    async def _handle_client(self, port: int,
                              client_r: asyncio.StreamReader,
                              client_w: asyncio.StreamWriter,
                              tls_terminated: bool) -> None:
         upstream_w = None
+        active_iid = None
         try:
             first = b""
             if tls_terminated:
@@ -241,8 +288,8 @@ class SipTlsProxyManager:
                         await client_w.drain()
                         return
 
-            engine_ip = await self._resolve(iid)
-            if not engine_ip:
+            active_iid, engine_ip, candidates = await self._resolve_active(port)
+            if not engine_ip or not active_iid:
                 return
             upstream_ssl = _build_upstream_ssl() if tls_terminated else None
             upstream_r, upstream_w = await asyncio.wait_for(
@@ -255,8 +302,7 @@ class SipTlsProxyManager:
                 if tls_terminated and self._data_dir:
                     try:
                         chunk_txt = first.decode("latin-1", errors="ignore")
-                        if "pn-provider=" in chunk_txt or "pn-prid=" in chunk_txt or "pn-tok=" in chunk_txt:
-                            sniff_sip_push_contacts(self._data_dir, iid, chunk_txt)
+                        self._sniff_to_lines(candidates, chunk_txt)
                         init_tail = chunk_txt[-_SNIFF_TAIL_BYTES:]
                     except Exception:
                         pass
@@ -275,8 +321,7 @@ class SipTlsProxyManager:
                             try:
                                 chunk_txt = data.decode("latin-1", errors="ignore")
                                 combined = (tail + chunk_txt)[-2 * _SNIFF_TAIL_BYTES:]
-                                if "pn-provider=" in combined or "pn-prid=" in combined or "pn-tok=" in combined:
-                                    sniff_sip_push_contacts(self._data_dir, iid, combined)
+                                self._sniff_to_lines(candidates, combined)
                                 tail = combined[-_SNIFF_TAIL_BYTES:]
                             except Exception:
                                 pass
@@ -298,7 +343,7 @@ class SipTlsProxyManager:
                 task.cancel()
             await asyncio.gather(*pending, *done, return_exceptions=True)
         except Exception as exc:
-            log.debug("sip-tls proxy line=%s session ended: %r", iid, exc)
+            log.debug("sip-tls proxy port=%s line=%s session ended: %r", port, active_iid, exc)
         finally:
             for writer in (upstream_w, client_w):
                 if writer is not None:

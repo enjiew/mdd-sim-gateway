@@ -1149,6 +1149,17 @@ def _auto_promote_card_draft(inst: dict, card_info: dict, cards: list[dict]) -> 
     # Preserve only explicit per-line SIP fields; carrier profile defaults are merged
     # dynamically at display and render time so profile updates reach auto lines.
     sip = dict(inst.get("sip") or {})
+    # On a single native USB eUICC reader, let newly discovered eSIM profiles inherit any
+    # existing external SIP-TLS + Linphone Push config from sibling lines on the same reader
+    # so one Linphone account on :5061 keeps working automatically across eSIM switches.
+    if not sip.get("external") and not (card_info.get("virtual_slots") or []):
+        for sibling in cfg.list_instances():
+            if str(sibling.get("id") or "") == str(inst.get("id") or ""):
+                continue
+            sib_ext = cfg.normalize_external_sip((sibling.get("sip") or {}).get("external"))
+            if any(a.get("enable") and a.get("username") for a in sib_ext):
+                sip["external"] = [dict(a, linphone_push=dict(a.get("linphone_push") or {})) for a in sib_ext]
+                break
     # A draft normally arrives already named; only a name generated here needs deduplicating.
     resolved_iccid = str(card_info.get("iccid") or inst.get("iccid") or "")
     generated_name = not str(inst.get("name") or "").strip()
